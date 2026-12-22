@@ -6,7 +6,7 @@
 /* Hang detection and recovery of the A830 (ARCHITECTURE 4.13.4, IMPLEMENTATION_PLAN M10 and M13 b).
  *
  * Global device loss (hang-class faults only; SMMU page faults never come here, they cost the one connection its FAR
- * belongs to): RBBM_INT_0_STATUS HANG_DETECT or CP_HW_ERROR, the software watchdog (2 s without progress while work is
+ * belongs to): RBBM_INT_0_STATUS HANG_DETECT or CP_HW_ERROR, the software watchdog (4 s without a retired job while work is
  * in flight), a GMU fatal (CM3 fault bit 15, WDOG_BITE), a WPTR fenced write dropped 200 times, a failed slumber or
  * wake. Every such report goes to the recovery:
  *   gate (no submission, no new connection) -> RBBM_INT_0_MASK = 0 -> snapshot into the status block -> GBIF halt (Linux a8xx_bus_clear_pending_transactions: GX side,
@@ -94,10 +94,11 @@ struct A830RecoveryOps {
 };
 
 struct A830RecoveryConfig {
-    /* Linux erhai-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
-     * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
-    uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
-    uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */
+    /* Linux erhai-v1.0.2: only the fence counts (a8xx_gpu.c:1336 a8xx_progress is always true), and the hang is the fourth timer
+     * expiry without one (msm_gpu.c:705-745, msm_gpu.h:241). round_jiffies_up (msm_gpu.c:698-703) puts the expiries 1 s apart
+     * while nothing is submitted; a submit re-arms its timer (msm_gpu.c:943), but not this one, so a busy desktop cannot hide a hang. */
+    uint32_t watchdogPeriodMs=250;  /* fence check period while work is in flight */
+    uint32_t watchdogLimitMs=4000;  /* no retired job for this long = hang */
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 
@@ -176,8 +177,7 @@ private:
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
     /* watchdog */
     uint64_t wdLastProgress_=0;
-    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0,wdProgressRetries_=0;
-    uint64_t wdIb1_=0;
+    uint32_t wdFence_=0;
     bool wdArmed_=false;
 };
 

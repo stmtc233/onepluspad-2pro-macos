@@ -17,7 +17,7 @@
 //    synchronously instead, from the thread that makes the access, before it (see "the synchronous trace" below).
 //  sm8750-gpu-delay=<s> (default 0): the survey or bring-up thread waits that long first (after the root is up, say), so a hang there
 //  does not also stop the boot.
-//  sm8750-gpu-hang-ms=<ms> (default 0: 2000): the time without progress the fence and recovery watchdogs call a hang (1000..60000).
+//  sm8750-gpu-hang-ms=<ms> (default 0: 4000): the time without a retired job the fence and recovery watchdogs call a hang (250..60000).
 //  The session's GPU events (NativeAdrenoPublish.cpp: failed calls, refused opens, recoveries and their snapshot, page faults, the
 //  device lost, the clients) are printed as "Sm8750Gpu: gpu ..." through the same ring, whatever sm8750-gpu-trace says.
 //  2026-11-11 (docs/drivers/gpu.md "System suspend", "The LLCC island", "Ceiling slots"):
@@ -526,8 +526,8 @@ extern "C" void boot_progress_gpu_event(const char *text)
 {
   if (text) ringPush("gpu ", text, RingBytes);
 }
-// sm8750-gpu-hang-ms=<ms>: the time without progress (fence, ring read pointer, BR's IB1) the fence and recovery watchdogs call a hang;
-// absent or 0: their 500 ms default (Linux msm hangcheck). Kept in 250..60000.
+// sm8750-gpu-hang-ms=<ms>: the time without a retired job the fence and recovery watchdogs call a hang;
+// absent or 0: their 4000 ms default (A830RecoveryConfig). Kept in 250..60000.
 extern "C" uint32_t adreno830_board_hang_ms(void)
 {
   const uint32_t ms = bootArg("sm8750-gpu-hang-ms", 0);
@@ -1168,7 +1168,7 @@ void registerGpuFaultTest()
 // ---- test-only real GPU hang with a known culprit (sm8750-gpu-fault-test=1, machdep.sm8750_gpu_fault_hold; gpu-recover2) --------------
 // Root writes a pid: the next submission of that process's GPU connections starts with a wait nothing ever satisfies
 // (NativeAdrenoSubmit::armHold), so the CP stops inside that process's job and every later job (WindowServer's frames included) queues
-// behind it, in flight. The fence watchdog finds the hang after sm8750-gpu-hang-ms (2 s) and the recovery runs: with the replay
+// behind it, in flight. The fence watchdog finds the hang after sm8750-gpu-hang-ms (4 s) and the recovery runs: with the replay
 // only that process's connection is faulted, the others' jobs are replayed. ESRCH: no live GPU connection of that pid. Read: holds armed
 // so far.
 uint32_t gFaultHolds;

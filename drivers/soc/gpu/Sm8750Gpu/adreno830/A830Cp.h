@@ -87,7 +87,7 @@ struct A830CpStall {
     A830CpStallPipe pipe[2];                                         /* BR, BV */
     bool valid;
 };
-/* The software watchdog's progress sample (ARCHITECTURE 4.13.4): any change of any field is progress. */
+/* A sample of the CP's position; the hang watchdogs judge by the fence alone and do not use it. */
 struct A830CpProgress {
     uint32_t fence;          /* memptrs completed fence */
     uint32_t rptr,bv_rptr;   /* CP_RB_RPTR, CP_RB_RPTR_BV */
@@ -206,7 +206,7 @@ public:
      * GBIF_HALT = 1 until GBIF_HALT_ACK bit 0, GBIF_HALT = 2 until bit 1, then GBIF_HALT = 0; each wait timeout_us at most
      * (100 ms, A830_T_GBIF_HALT_US). The acknowledges are recorded; a timeout is returned (the caller forces the GMU off anyway). */
     IOReturn haltGbif(uint32_t timeout_us);
-    /* The watchdog sample (MMIO lock for the BR aperture). */
+    /* The CP position sample (MMIO lock for the BR aperture). */
     IOReturn readProgress(A830CpProgress *);
     /* The CP_HW_ERROR detail (MMIO lock, apertures of the reported pipes, back to 0). */
     IOReturn readFault(A830CpFault *);

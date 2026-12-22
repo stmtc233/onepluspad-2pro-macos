@@ -12,7 +12,7 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       g_kernel_kmod_info): prepare/commit report steps 4/5; the macOS accelerator is the kext's AGXAccelerator personality on the
       NativeAdrenoGpuPublished service native_adreno_publish registers. The 128 KiB cmd-db snapshot on the heap (allocated once by
       adreno830_start): the k27 collection's largest __DATA gap for a native kext is about 166 KiB. 2026-11-11: the fence and recovery
-      watchdogs take piano-gpu-hang-ms (adreno830_board_hang_ms, 0: their 2 s), and the hang verdict's snapshot goes to
+      watchdogs take piano-gpu-hang-ms (adreno830_board_hang_ms, 0: their own limit), and the hang verdict's snapshot goes to
       native_adreno_note_hang_snapshot (a weak no-op here, the shell's definition prints it). 2026-11-11, the GPU's idle power
       (A830Idle.h, piano-gpu-idle through the board hooks adreno830_board_idle/_event, weak defaults here: mode 0): bindPower turns
       off the touch pre-wake from mode 1 and selects P1's full slumber after piano-gpu-idle-ms in mode 2 (unless pagani-gpu-slumber

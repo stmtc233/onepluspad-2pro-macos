@@ -474,22 +474,6 @@ void A830Irq::snapshot(A830FaultReport *out)
     *out=r;
 }
 
-bool A830Irq::probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem)
-{
-    RecoveryAccess access(*this);
-    if(!access.allowed())return false;
-    if(!started_)return false;
-    if(!gxAcquire()) {gxRelease();return false;}
-    *rptr=gpuRead(A8XX_CP_RB_RPTR);
-    lockMmio();
-    *ib1_base=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE)|uint64_t(readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE_HI))<<32;
-    *ib1_rem=readPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE);
-    gpuWrite(A8XX_CP_APERTURE_CNTL_HOST,A8XX_CP_APERTURE_CNTL_HOST_PIPE(A8XX_PIPE_NONE));
-    unlockMmio();
-    gxRelease();
-    return true;
-}
-
 void A830Irq::report(A830FaultKind kind,uint16_t reason,uint32_t int_status,uint64_t detail,A830FaultReport *out)
 {
     snapshot(out);

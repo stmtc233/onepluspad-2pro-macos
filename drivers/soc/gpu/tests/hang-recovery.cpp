@@ -465,6 +465,25 @@ void testRecoveringWaiterWakeup()
     std::puts("PASS: recovering wakes sleeping fence waiter with kIOReturnTimeout for retry");
 }
 
+/* The fence watchdog's default limit: one job may keep the CP in place for just under 4 s, and a retired job starts the count again. */
+void testFenceWatchdogLimit()
+{
+    uint32_t memptrs[1024]{};
+    memptrs[1] = 8;
+    a830HostManualCalls(true);
+    A830Fence fence;
+    A830FenceConfig fc{};
+    fc.memptrs = memptrs;
+    CHECK(fence.start(fc) == kIOReturnSuccess);
+    fence.submitted(10);
+    for (unsigned i = 0; i < 15; ++i) CHECK(a830HostRunCalls(true) == 1 && !fence.lost());
+    memptrs[1] = 9;
+    for (unsigned i = 0; i < 16; ++i) CHECK(a830HostRunCalls(true) == 1 && !fence.lost());
+    CHECK(a830HostRunCalls(true) == 1 && fence.lost());
+    a830HostManualCalls(false);
+    std::puts("PASS: fence watchdog lets one job run for 4 s and restarts on a retired job");
+}
+
 struct RecoveryHarness {
     A830PowerState power;
     A830Recovery rec;
@@ -820,6 +839,7 @@ int main()
 {
     testCulpritKeepsItsConnection();
     testRecoveringWaiterWakeup();
+    testFenceWatchdogLimit();
     testPlanUnavailable();
     testRepeatedHangsRecoverAndOnlyStepFailureLoses();
     testOrphanReclaimMountAndContextScopedClose();

@@ -450,7 +450,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
 #endif
     }
-    /* 5. Hang watchdog every 500 ms while work is in flight. */
+    /* 5. Hang watchdog every 250 ms while work is in flight. */
     if(recovery_) {
         const uint64_t period=ms(recovery_->config().watchdogPeriodMs);
         if(now>=nextWatchdog_) {recovery_->watchdogTick(now);nextWatchdog_=now+period;}

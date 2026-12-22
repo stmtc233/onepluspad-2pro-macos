@@ -110,7 +110,7 @@ enum A830FaultKind : uint8_t {
     A830IrqFaultNone,
     A830IrqFaultHang,         /* RBBM_INT_0_STATUS HANG_DETECT (bit23) */
     A830IrqFaultCpHwError,    /* RBBM_INT_0_STATUS CP_HW_ERROR (bit9) */
-    A830IrqFaultWatchdog,     /* software watchdog: 2 s of work in flight without progress (A830Fence) */
+    A830IrqFaultWatchdog,     /* software watchdog: 4 s of work in flight without a retired job (A830Fence) */
     A830IrqFaultGmu,          /* GMU fatal: CM3 fault (GMU2HOST bit15) or WDOG_BITE (A830Gmu reports it here) */
     A830IrqFaultWptr,         /* the fenced WPTR write still dropped after 200 tries (NativeAdrenoRing reports it here) */
     A830IrqFaultAhbFence,     /* IFPC: the AHB fence never returned to ALLOW in the top half (KGSL gen8_irq_poll_fence) */
@@ -267,8 +267,6 @@ public:
     void escalate(A830FaultKind kind,uint16_t reason,uint64_t detail);
     /* The CP state of the snapshot, as escalate() takes it (thread context; takes the MMIO lock). */
     void snapshot(A830FaultReport *out);
-    /* Progress probe of the software watchdog (thread context): CP_RB_RPTR and the BR IB1 base and remaining size. */
-    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem);
     /* Kick retire_call (an observer that saw the fence pass while the interrupt is off). Any context. */
     void kickRetire();
     /* Recovery and slumber (ARCHITECTURE 4.13.4, 4.17): quiesce() reads RBBM_INT_0_STATUS and, when nothing pending is

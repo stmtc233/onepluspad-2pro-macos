@@ -240,39 +240,41 @@ static void testHangcheckAlignment()
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
-    initBin2(power,recovery,dcvs,c);
-    CHECK(recovery.config().watchdogPeriodMs==250);
-    CHECK(recovery.config().watchdogLimitMs==500);
 
-    // 1. Stuck CP without progress fires at 500 ms after first arming (strictly < display 2000 ms).
-    gOps.lastSubmitted=10;gOps.retired=9;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=100;
-    gPipeRegs[A8XX_CP_IB1_BASE]=0x1000;
-    gPipeRegs[A8XX_CP_IB1_REM_SIZE]=16;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    gEnv.now+=250*Ms;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    gEnv.now+=250*Ms;
-    CHECK(recovery.watchdogTick(gEnv.now));
-    CHECK(recovery.pending() && recovery.stats().reports==1);
-
-    // 2. Advancing CP without fence retirement allows at most 3 progress retries, then declares hang.
-    initBin2(power,recovery,dcvs,c);
-    gOps.lastSubmitted=20;gOps.retired=19;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=200;
-    CHECK(!recovery.watchdogTick(gEnv.now));
-    for(unsigned retry=0;retry<3;++retry) {
-        gEnv.now+=250*Ms;
-        gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=201+retry;
+    // An unretired fence is a hang after 4 s, whether the CP stands in one long dispatch or keeps moving.
+    for(bool moving : {false,true}) {
+        initBin2(power,recovery,dcvs,c);
+        gOps.lastSubmitted=10;gOps.retired=8;
         CHECK(!recovery.watchdogTick(gEnv.now));
+        gEnv.now+=3750*Ms;
+        CHECK(!recovery.watchdogTick(gEnv.now));
+        gOps.retired=9;   // a retired job starts the count again
+        CHECK(!recovery.watchdogTick(gEnv.now));
+        for(unsigned ms=250;ms<4000;ms+=250) {
+            gEnv.now+=250*Ms;
+            if(moving)gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=100+ms;
+            CHECK(!recovery.watchdogTick(gEnv.now));
+        }
+        gEnv.now+=250*Ms;
+        CHECK(recovery.watchdogTick(gEnv.now));
+        CHECK(recovery.pending() && recovery.stats().reports==1);
+        gEnv.now+=4000*Ms;   // reported once: the recovery owns it now
+        CHECK(!recovery.watchdogTick(gEnv.now));
+        CHECK(recovery.stats().reports==1);
     }
-    gEnv.now+=250*Ms;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=204;
+
+    // An idle GPU is never a hang, and the 4 s start with the work, not with the idle time before it.
+    initBin2(power,recovery,dcvs,c);
+    gOps.lastSubmitted=gOps.retired=10;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gEnv.now+=8000*Ms;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gOps.lastSubmitted=11;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    gEnv.now+=3750*Ms;
     CHECK(!recovery.watchdogTick(gEnv.now));
     gEnv.now+=250*Ms;
-    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=205;
     CHECK(recovery.watchdogTick(gEnv.now));
-    CHECK(recovery.pending() && recovery.stats().reports==1);
 }
 
 static void testThermalVoteRounding()

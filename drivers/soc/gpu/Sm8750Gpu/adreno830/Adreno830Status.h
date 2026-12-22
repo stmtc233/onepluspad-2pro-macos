@@ -247,8 +247,8 @@ unsigned native_adreno_client_tick(Adreno830StatusClients *clients);
  * boot_progress_gpu_event: one line of an event the session's console must show whatever the trace and status settings are (a call
  * that failed, an open refused, a recovery and its snapshot, a page fault, the device lost, the clients); the board prints it as
  * "Sm8750Gpu: gpu <text>", and the callers rate-limit. Any context but a primary interrupt handler: the board only copies the line
- * into its ring. adreno830_board_hang_ms: sm8750-gpu-hang-ms, the time without progress that the fence and recovery watchdogs call a
- * hang (0: theirs, 2000 ms). */
+ * into its ring. adreno830_board_hang_ms: sm8750-gpu-hang-ms, the time without a retired job that the fence and recovery watchdogs call
+ * a hang (0: theirs, 4000 ms). */
 void boot_progress_gpu_event(const char *text);
 uint32_t adreno830_board_hang_ms(void);
 #endif

@@ -49,7 +49,7 @@
  *
  *
  * The service thread (run()) also drives the rest of the run-time work: the pending recovery, slumber and touch
- * pre-wake (A830PowerState::tick), the hang watchdog every 500 ms while work is in flight, the fault poll of unwired
+ * pre-wake (A830PowerState::tick), the hang watchdog every 250 ms while work is in flight, the fault poll of unwired
  * interrupts and the status rows once a second, and the host DDR floor raise on MDP underruns (4.3.3). */
 
 struct A830DcvsTable {

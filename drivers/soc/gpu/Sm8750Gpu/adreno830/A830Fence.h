@@ -18,8 +18,8 @@
  * kIOReturnTimeout ("not yet": Turnip retries a timeout and turns every other error into a lost device), kIOReturnNotResponding
  * means the device is lost, kIOReturnAborted only that the caller's connection is closing.
  *
- * The software watchdog (4.13.4): while work is in flight a thread call looks every 500 ms at the fence, the RPTR shadow, and
- * the BR CP_RB_RPTR / CP_IB1_BASE / CP_IB1_REM_SIZE (A830Irq::probe); 2 s without any change is a hang, escalated through
+ * The software watchdog (4.13.4): while work is in flight a thread call looks every 250 ms at the fence; 4 s without a
+ * retired job is a hang (where the CP stands says nothing: one dispatch can hold it for most of a second), escalated through
  * A830Irq::escalate (A830IrqFaultWatchdog, reason 18) to the recovery entry.
  *
  * The queue meter (4.13.5): how long each submission waits in the one ring (no priorities: the display's scanout blit queues
@@ -53,9 +53,9 @@ enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQue
 
 struct A830FenceConfig {
     volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
-    A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
+    A830Irq *irq;                 /* watchdog escalation; retire kick while 332 is off; may be null (a hang then only marks the fence lost) */
     uint32_t watchdog_period_ms;  /* 0: 250 (Linux msm DRM_MSM_HANGCHECK_DEFAULT_PERIOD / 2) */
-    uint32_t hang_ms;             /* 0: 500 (2 * watchdog_period_ms; max 1000 ms with 3 progress retries) */
+    uint32_t hang_ms;             /* 0: 4000, as A830RecoveryConfig::watchdogLimitMs */
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
     void (*signalled)(void *context);   /* every signal(), interrupt context (A830PowerState::noteRetired); may be null */
     void *signalled_context;
@@ -73,8 +73,7 @@ struct A830WaitStats {
 struct A830WatchdogStats {
     uint64_t ticks,armed,hangs;
     uint32_t stalled_ms;   /* current stall */
-    uint32_t last_fence,last_rptr,last_ib1_rem;
-    uint64_t last_ib1_base;
+    uint32_t last_fence;
 };
 
 class A830Fence final {
@@ -88,10 +87,8 @@ class A830Fence final {
     const uint32_t *ext_lost_=nullptr;         /* optional external device-lost gate (g.gate.lost) */
     const uint32_t *ext_recovering_=nullptr;   /* optional external recovery gate (g.gate.recovering) */
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
-    /* watchdog progress signature */
-    uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
-    uint64_t wd_ib1_base_=0;
-    uint32_t wd_stalled_ms_=0,wd_progress_retries_=0;
+    /* watchdog: the fence last seen and how long it has stood */
+    uint32_t wd_fence_=0,wd_stalled_ms_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */

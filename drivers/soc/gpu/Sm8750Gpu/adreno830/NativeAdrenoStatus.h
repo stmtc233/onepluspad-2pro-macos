@@ -84,7 +84,7 @@ struct NativeAdrenoFaultDetail {
 };
 void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *detail);
 #endif
-/* Global device loss, hang class only (RBBM HANG_DETECT, CP_HW_ERROR, the 2 s software watchdog, GMU CM3 fault / watchdog bite,
+/* Global device loss, hang class only (RBBM HANG_DETECT, CP_HW_ERROR, the 4 s software watchdog, GMU CM3 fault / watchdog bite,
  * the WPTR fenced write failing 200 times; ARCHITECTURE 4.13.4): every connection's faults += 1, every later submission fails with
  * kIOReturnNotResponding, waiters return it, and newUserClient refuses new GPU connections. reason is an A830Reason (recorded).
  * From M10 the orchestrator tries native_adreno_recovery_begin/end first and calls this only when recovery is not possible. */

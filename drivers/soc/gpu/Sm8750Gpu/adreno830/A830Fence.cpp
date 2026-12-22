@@ -13,10 +13,8 @@ extern "C" ErhaiTraceRing erhai_trace_gpu;
 namespace {
 A830Fence *gInstance;
 uint64_t gIrqCompletedWaits;
-/* Linux erhai-v1.0.2 drivers/gpu/drm/msm/msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94,
- * a6xx_gpu.c:2962 / a8xx_gpu.c:1336 (a8xx_progress): DRM_MSM_HANGCHECK_DEFAULT_PERIOD = 500 ms, halved to
- * 250 ms when CP progress is probed, with at most DRM_MSM_HANGCHECK_PROGRESS_RETRIES = 3 extra expirations. */
-constexpr uint32_t kWatchdogPeriodMs=250,kHangMs=500,kHangProgressRetries=3;
+/* The limit and its source: A830RecoveryConfig (A830Recovery.h). */
+constexpr uint32_t kWatchdogPeriodMs=250,kHangMs=4000;
 constexpr uint32_t kSliceUs=A830_FENCE_WAIT_SLICE_US;   /* 16 ms, ARCHITECTURE 4.13.3 */
 /* Queue meter stamps (4.13.5): the low 40 bits of mach time (about 15 h at 19.2 MHz: differences stay exact across the
  * wrap), whose work it is (NativeAdrenoRingSource*, 2 bits), the depth it saw (7 bits, saturating: only depths below
@@ -293,9 +291,8 @@ void A830Fence::armWatchdog()
     if(!started_ || lost() || __atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE))return;
     if(__atomic_exchange_n(&watchdog_armed_,true,__ATOMIC_ACQ_REL))return;
     while(__atomic_exchange_n(&wd_lock_,1u,__ATOMIC_ACQUIRE)) {}
-    /* A fresh run: the signature restarts from the first look. */
-    wd_stalled_ms_=0;wd_progress_retries_=0;wd_fence_=completed();wd_rptr_shadow_=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
-    wd_rptr_=~0u;wd_ib1_base_=~0ull;wd_ib1_rem_=~0u;
+    /* A fresh run: the time without a retired job starts from here. */
+    wd_stalled_ms_=0;wd_fence_=completed();
     ++wd_stats_.armed;
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
     a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
@@ -311,28 +308,12 @@ void A830Fence::watchdogTick()
     bool rearm=false,hang=false;
     uint32_t stalled=0;
     if(!lost() && !__atomic_load_n(&watchdog_stopped_,__ATOMIC_ACQUIRE) && inFlight()) {
-        const uint32_t fence=completed(),shadow=__atomic_load_n(&config_.memptrs[0],__ATOMIC_RELAXED);
-        uint32_t rptr=wd_rptr_,rem=wd_ib1_rem_;
-        uint64_t base=wd_ib1_base_;
-        const bool probed=config_.irq && config_.irq->probe(&rptr,&base,&rem);
-        const bool firstSample=probed && wd_rptr_==~0u;
-        const bool fenceProgressed=fence!=wd_fence_;
-        const bool cpProgressed=shadow!=wd_rptr_shadow_ ||
-                                (probed && !firstSample && (rptr!=wd_rptr_ || base!=wd_ib1_base_ || rem!=wd_ib1_rem_));
-        wd_fence_=fence;wd_rptr_shadow_=shadow;
-        if(probed) {wd_rptr_=rptr;wd_ib1_base_=base;wd_ib1_rem_=rem;}
-        if(fenceProgressed) {
-            wd_stalled_ms_=0;
-            wd_progress_retries_=0;
-        } else if(cpProgressed && wd_progress_retries_<kHangProgressRetries) {
-            ++wd_progress_retries_;
-            wd_stalled_ms_=0;
-        } else {
-            wd_stalled_ms_+=config_.watchdog_period_ms;
-        }
+        const uint32_t fence=completed();
+        if(fence!=wd_fence_)wd_stalled_ms_=0;
+        else wd_stalled_ms_+=config_.watchdog_period_ms;
+        wd_fence_=fence;
         stalled=wd_stalled_ms_;
-        wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;wd_stats_.last_rptr=probed?rptr:shadow;
-        wd_stats_.last_ib1_base=base;wd_stats_.last_ib1_rem=rem;
+        wd_stats_.stalled_ms=stalled;wd_stats_.last_fence=fence;
         if(stalled>=config_.hang_ms) {hang=true;++wd_stats_.hangs;}
         else rearm=true;
     }

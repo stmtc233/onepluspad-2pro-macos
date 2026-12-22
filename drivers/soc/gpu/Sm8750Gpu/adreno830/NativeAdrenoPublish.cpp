@@ -1806,7 +1806,7 @@ extern "C" void native_adreno_recovery_begin(bool charge_culprit)
     }
     if(any)bumpFencePageEpoch();
 #ifdef ADRENO830_MACOS
-    /* Who the recovery charges and whose jobs fail; a recovery takes a hang detection (>= 500 ms) first, so no rate limit. */
+    /* Who the recovery charges and whose jobs fail; a recovery takes a hang detection (seconds) first, so no rate limit. */
     char line[160];
     {
         const CoreBox *culprit=oldest<NativeAdrenoMaxClients?slotBox(oldest):nullptr;
