@@ -676,5 +676,37 @@ unsigned native_adreno_accelerator_instance_size(void);
 void native_adreno_accelerator_set_coherent_imports(IOService *accelerator,uint32_t level);
 #ifdef __cplusplus
 }
+/* Tracks processes that mapped NativeAdrenoScanoutType so BoImport skips hand-off lookup for ordinary clients. */
+struct Adreno830ScanoutClients {
+    int32_t pid=-1;
+    uint32_t multi=0;
+    uint32_t clients=0;
+    void noteLocked(bool *mapped,int32_t caller_pid)
+    {
+        if(!mapped || *mapped || caller_pid<0)return;
+        *mapped=true;
+        ++clients;
+        if(clients==1) {
+            __atomic_store_n(&pid,caller_pid,__ATOMIC_RELEASE);
+            __atomic_store_n(&multi,0u,__ATOMIC_RELEASE);
+        } else if(__atomic_load_n(&pid,__ATOMIC_RELAXED)!=caller_pid) {
+            __atomic_store_n(&multi,1u,__ATOMIC_RELEASE);
+        }
+    }
+    void clearLocked(bool *mapped)
+    {
+        if(!mapped || !*mapped)return;
+        *mapped=false;
+        if(clients && !--clients) {
+            __atomic_store_n(&pid,-1,__ATOMIC_RELEASE);
+            __atomic_store_n(&multi,0u,__ATOMIC_RELEASE);
+        }
+    }
+    bool mayHave(int32_t caller_pid) const
+    {
+        return __atomic_load_n(&multi,__ATOMIC_ACQUIRE)!=0 ||
+            (caller_pid>=0 && __atomic_load_n(&pid,__ATOMIC_ACQUIRE)==caller_pid);
+    }
+};
 #endif
 #endif

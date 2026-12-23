@@ -60,6 +60,36 @@ int main()
         taken[s] = true;
     }
     assert(NativeAdrenoClientSlotFor(false, w, taken) == NativeAdrenoMaxClients);
+
+    // Scanout client tracking skips ordinary processes, handles kernel_task (pid 0), multi-connection/multi-process, and resets on close/restart.
+    Adreno830ScanoutClients sc{};
+    bool connA = false, connB = false, connC = false;
+    assert(sc.pid == -1 && !sc.mayHave(0) && !sc.mayHave(-1) && !sc.mayHave(100));
+    sc.noteLocked(nullptr, 100);
+    sc.noteLocked(&connA, -1);
+    assert(!connA && sc.clients == 0 && sc.pid == -1);
+    sc.clearLocked(nullptr);
+    sc.clearLocked(&connA);
+    sc.noteLocked(&connA, 0);  // kernel_task (pid 0) is valid
+    assert(connA && sc.clients == 1 && !sc.multi && sc.mayHave(0) && !sc.mayHave(-1) && !sc.mayHave(100));
+    sc.clearLocked(&connA);
+    assert(!connA && sc.clients == 0 && sc.pid == -1 && !sc.mayHave(0));
+    sc.noteLocked(&connA, 100);
+    assert(connA && sc.clients == 1 && !sc.multi && sc.mayHave(100) && !sc.mayHave(200));
+    sc.noteLocked(&connA, 100);  // repeated map on the same connection does not double count
+    assert(sc.clients == 1 && !sc.multi);
+    sc.noteLocked(&connB, 100);  // second connection in the same process (e.g. handoff + live)
+    assert(connB && sc.clients == 2 && !sc.multi && sc.mayHave(100) && !sc.mayHave(200));
+    sc.noteLocked(&connC, 200);  // second process becomes conservative multi-client mode
+    assert(connC && sc.clients == 3 && sc.multi == 1 && sc.mayHave(100) && sc.mayHave(200) && sc.mayHave(300));
+    sc.clearLocked(&connA);
+    sc.clearLocked(&connA);  // idempotent
+    sc.clearLocked(&connB);
+    assert(!connA && !connB && sc.clients == 1 && sc.multi == 1 && sc.mayHave(200));
+    sc.clearLocked(&connC);
+    assert(!connC && sc.clients == 0 && sc.pid == -1 && sc.multi == 0 && !sc.mayHave(100) && !sc.mayHave(200));
+    sc.noteLocked(&connA, 300);  // restarted compositor PID
+    assert(sc.mayHave(300) && !sc.mayHave(100));
     std::puts("client-windows: PASS");
     return 0;
 }

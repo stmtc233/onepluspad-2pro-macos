@@ -225,6 +225,7 @@ struct Published {
     uint32_t displayHoldWait=0;
     uint64_t displayHoldTicketed=0;
     uint64_t displayHoldSync=0;
+    Adreno830ScanoutClients scanout{};
 } g;
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
@@ -387,6 +388,7 @@ class AGXDeviceUserClient : public IOUserClient {
     unsigned slot_=NativeAdrenoMaxClients;
     char name_[20]{};
     task_t handoffTask_=nullptr;   /* referenced: the task that called the hand-off methods through this connection (first call) */
+    bool scanout_mapped_=false;
     /* Calls by class since the boot (relaxed, every call), and what native_adreno_client_tick took of them. In the object, not the box:
      * a call that raced the close may still count here, and a box can go away with its orphan. */
     uint32_t classCalls_[Adreno830CallClasses]{},classSeen_[Adreno830CallClasses]{};
@@ -798,6 +800,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     IOLockLock(g.lock);
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;gMailboxMapped=false;}
     if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
+    g.scanout.clearLocked(&scanout_mapped_);
     IOLockUnlock(g.lock);
     if(lock_) {
         IOLockLock(lock_);
@@ -857,7 +860,7 @@ void AGXDeviceUserClient::handoffClosed()
 void AGXDeviceUserClient::free()
 {
     handoffClosed();   /* freed without a close (never expected) */
-    if(g.lock) {IOLockLock(g.lock);if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);IOLockUnlock(g.lock);}
+    if(g.lock) {IOLockLock(g.lock);g.scanout.clearLocked(&scanout_mapped_);if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);IOLockUnlock(g.lock);}
     dropViews(0);
     if(views_) {IODelete(views_,View,max_views_);views_=nullptr;}
     if(box_ && live_ && g.lock) {
@@ -880,9 +883,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     if(!memory || !options)return kIOReturnBadArgument;
     IOReturn status=kIOReturnNotFound;
     if(type==NativeAdrenoScanoutType) {
-        if(!live_ && !handoffOnly_)return kIOReturnNotReady;
+        if(!g.lock || closing() || (!live_ && !handoffOnly_))return kIOReturnNotReady;
         IOMemoryDescriptor *scanout=native_gop_handoff_memory();
         if(!scanout)return kIOReturnNotReady;
+        IOLockLock(g.lock);
+        const bool ok=!closing() && (live_ || handoffOnly_);
+        if(ok)g.scanout.noteLocked(&scanout_mapped_,proc_selfpid());
+        IOLockUnlock(g.lock);
+        if(!ok) {scanout->release();return kIOReturnNotReady;}
         *memory=scanout;                        /* already retained for the caller */
         *options=kIOMapAnywhere|kIOMapInhibitCache;   /* firmware framebuffer: device memory, never cached by the CPU */
         return kIOReturnSuccess;
@@ -1197,7 +1205,8 @@ IOReturn AGXDeviceUserClient::importBo(const void *input,size_t input_size,void 
     NativeAdrenoAbiBoAllocReply reply{};
     task_t task=current_task();
     NativeAdrenoScanoutMapping scanout{};
-    IOMemoryDescriptor *memory=native_gop_handoff_memory();   /* retained for this call; the presenter keeps its own */
+    const bool may_have_scanout=g.scanout.mayHave(proc_selfpid());
+    IOMemoryDescriptor *memory=may_have_scanout?native_gop_handoff_memory():nullptr;   /* retained for this call; the presenter keeps its own */
     if(memory) {
         /* The task's existing mapping of the scanout descriptor (made through clientMemoryForType), found without creating one. */
         IOMemoryMap *map=memory->createMappingInTask(task,0,kIOMapAnywhere|kIOMapReference,0,0);
