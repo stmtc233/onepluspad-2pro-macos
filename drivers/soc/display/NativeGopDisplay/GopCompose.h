@@ -25,6 +25,11 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if __has_include("FrameTrace.h")
+#include "FrameTrace.h"
+#elif __has_include("../../frametrace/FrameTrace.h")
+#include "../../frametrace/FrameTrace.h"
+#endif
 
 namespace gopcompose {
 
@@ -457,6 +462,7 @@ struct Job {
   // countdown has neither: the copy thread recomposes what it drew since its last whole composition, or the whole panel (planJob).
   bool frameAll = true;
   Rect frameDamage;
+  bool baseChanged = false;      // layer 0 was updated or turned off (propagated across mergeJobs)
   bool overlayChanged = false;   // layer 1 was shown, moved, given another image or hidden (a damage plan then redraws its rectangles)
   const void *base = nullptr;      // layer 0 (nullptr: black)
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
@@ -539,6 +545,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
     j.fenced = true;
     j.fence = older.fence;
   }
+  j.baseChanged = older.baseChanged || newer.baseChanged;
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
@@ -909,6 +916,7 @@ struct Pipeline {
       refreshLeft = 0;
     if (job.kind == Job::kNone) return job;
     ++content;
+    job.baseChanged = change->base || change->baseOff;
     job.overlayChanged = change->overlay;
     job.fenced = fenced;
     job.fence = fence;
@@ -986,6 +994,107 @@ inline StartPlan startPlan(bool bars, bool fillGiven, uint32_t fillRgb, bool tex
 inline bool textConsole(uint64_t display, bool verbose, uint32_t vcText)
 {
   return !display || verbose || vcText;
+}
+
+// ------------------------------------------------------------------------------------------- Phase 0 trace helpers (RFC #563)
+// Shared by NativeGopDisplay.cpp and host tests (display-hold.cpp, gop_host.cpp) so sync emission
+// cardinality and terminal presentation classification execute the exact production logic.
+struct SyncOutcome {
+  bool answered = false;
+  bool retired = true;
+  bool covered = false;
+  uint32_t tracedFence = 0;
+  bool tracedFenced = false;
+};
+
+template <class WaitHoldFn, class WaitFenceFn, class TraceOnFn, class TraceEmitFn>
+inline SyncOutcome runGpuSync(const Job &job, WaitHoldFn &&waitHold, WaitFenceFn &&waitFence,
+                              TraceOnFn &&traceOn, TraceEmitFn &&traceEmit)
+{
+  SyncOutcome out{};
+  out.tracedFence = job.fence;
+  out.tracedFenced = job.fenced;
+  HoldFenceCover holdCover{};
+  if (traceOn())
+    traceEmit(kErhaiTraceGpuSyncStart, uint32_t(job.content),
+              job.holdWatermark ? uint32_t(job.holdWatermark) : job.fence,
+              erhaiPackGpuSyncStart(job.holdWatermark || job.fenced, job.holdWatermark != 0, job.refresh,
+                                    uint32_t(job.kind)));
+  if (job.holdWatermark) {
+    waitHold(job.holdWatermark, [&](uint32_t ring, uint32_t ringFence) {
+      if (!ringFence) return;
+      out.tracedFenced = true;
+      out.tracedFence = ringFence;
+      out.answered = true;
+      if (!waitFence(ringFence, false))
+        out.retired = false;
+      holdCover.noteWaited(ring, ringFence);
+    }, [&](bool timedOut) {
+      if (timedOut) {
+        out.answered = true;
+        out.retired = false;
+        out.covered = false;
+      } else if (out.answered && out.retired) {
+        out.covered = true;
+      }
+    });
+  }
+  if (holdCover.needsFence(job, out.retired)) {
+    out.tracedFenced = true;
+    out.tracedFence = job.fence;
+    out.answered = true;
+    if (!waitFence(job.fence, true))
+      out.retired = false;
+    out.covered = out.answered && out.retired;
+  }
+  if (traceOn())
+    traceEmit(kErhaiTraceFenceDone, uint32_t(job.content), out.tracedFence,
+              (out.retired ? 1u : 0u) | (out.answered ? 2u : 0u) | (out.tracedFenced ? 4u : 0u) |
+              (job.refresh ? 8u : 0u));
+  return out;
+}
+
+constexpr bool composeWasCancelled(bool anyCancelled, bool anyFailed)
+{
+  return anyCancelled && !anyFailed;
+}
+
+constexpr uint32_t composeAbortOutcome(bool cancelled)
+{
+  return cancelled ? kErhaiPresentAborted : kErhaiPresentFailed;
+}
+
+constexpr bool isNewPresentation(const Job &job, uint64_t presentedContent, bool latched, bool copied)
+{
+  return (latched || copied) && job.content != 0 && job.content != presentedContent;
+}
+
+constexpr uint32_t terminalOutcome(bool flipped, bool latched, bool copied, unsigned planCount)
+{
+  return (flipped && latched) ? kErhaiPresentFlipped
+       : flipped ? kErhaiPresentReshowNoLatch
+       : copied ? kErhaiPresentCopied
+       : (planCount == 0) ? kErhaiPresentNotNeeded
+       : kErhaiPresentFailed;
+}
+
+struct PackedPresentMeta {
+  uint32_t content;
+  uint32_t b;
+  uint32_t c;
+};
+
+constexpr PackedPresentMeta packJobPresentMeta(const Job &job, uint32_t outcome, bool cursorOnlyFlip,
+                                               bool dpuResponded, bool bootBackDone, bool latched,
+                                               bool copied, bool retryPresented, uint32_t inFlightCount,
+                                               uint32_t dpuResult)
+{
+  return {
+    uint32_t(job.content),
+    erhaiPackPresentMeta(outcome, !job.refresh && job.baseChanged, !job.refresh && job.overlayChanged,
+                         cursorOnlyFlip, bootBackDone, latched, copied, retryPresented, inFlightCount),
+    dpuResponded ? dpuResult : ERHAI_TRACE_NO_FLIP_RESULT
+  };
 }
 
 }  // namespace gopcompose

@@ -1773,6 +1773,17 @@ static void testCursorPlane()
   for (auto &w : r.dpu.writes) CHECK(w.first != dma4 + kUbwcStatic && w.first != dma5 + kUbwcStatic);
   CHECK(r.f.fsr() == 0 && r.f.st.underruns == 0 && r.f.st.cursorFlips == 1 && r.f.st.cursorCleans == 1);
 
+  // 1b. Unchanged-base combined flip (keepBase = 0, same base surface &d0, moved cursor):
+  //     DPU latches the cursor change without reprogramming VIG0..3, still returning Shown + latched=1.
+  //     Documents RFC #563 Phase 0 proxy boundary: PresentMeta cannot distinguish this from a new base latch.
+  r.dpu.writes.clear();
+  q = req(&d0);
+  q.cursor = curReq(&c0, 220, 320);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+  CHECK(r.f.slots.shown == 0 && r.f.st.cursorFlips == 2 && r.f.st.cursorOnlyFlips == 0);
+  for (auto &w : r.dpu.writes)
+    CHECK(w.first < kMdp + kPipes[0].base || w.first >= kMdp + kPipes[3].base + 0x2000u);
+
   // 2. Cursor-only flip across the center seam x=1696 (x=1660, w=64 -> left 36 px on DMA4, right 28 px on DMA5).
   r.dpu.writes.clear();
   q = {};
@@ -1781,7 +1792,7 @@ static void testCursorPlane()
   q.keepBase = 1;
   q.cursor = curReq(&c0, 1660, 400);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
-  CHECK(r.f.st.cursorOnlyFlips == 1 && r.f.st.cursorFlips == 2 && r.f.st.cursorMaps == 1);
+  CHECK(r.f.st.cursorOnlyFlips == 1 && r.f.st.cursorFlips == 3 && r.f.st.cursorMaps == 1);
   CHECK(lm6Src(0) == cursor::kSideSource[0] && lm6Src(1) == cursor::kSideSource[0]);
   CHECK(lm6Src(2) == cursor::kSideSource[1] && lm6Src(3) == cursor::kSideSource[1]);
   CHECK((r.dpu.rd(ctl + kCtlPipeActive) & (cursor::kFetchBit[0] | cursor::kFetchBit[1])) ==

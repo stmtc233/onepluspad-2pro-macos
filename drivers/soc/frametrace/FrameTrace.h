@@ -34,12 +34,54 @@ enum {
   kErhaiTraceFenceDone = 18,    // a: content, b: fence, c: bit0 retired, bit1 GPU answered, bit2 fenced, bit3 refresh job
   kErhaiTraceFlipRequest = 19,  // a: content (Sm8750Dpu flip call starts)
   kErhaiTraceFlipDone = 20,     // a: content, b: Sm8750Dpu result | latched << 16, c: flush-to-latch us (the call returned)
-  kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 cont time - latchAbs; 0x80000000 if 0)
+  kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: calibrated refresh periodAbs (low 32 bits)
   kErhaiTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kErhaiTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 erhai_vsync_lock, bit1 hw active
   kErhaiTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | bit1 bootBack | bit2 preserved | (total << 8)
+  // Additive Phase 0 diagnostics (26..28; ignored by older decoders, preserving 24-byte entry ABI and version 1):
+  // a: content, b: mask[3:0] | job.kind[11:8] | base[12] | baseOff[13] | overlay[14] | hasHold[16] | fenced[17] | layer1SurfaceChanged[18], c: swap id
+  kErhaiTraceSwapMeta = 26,
+  // a: content, b: low 32 bits of holdWatermark (diagnostic tag) or fence, c: willWait[0] | hasHold[1] | refresh[2] | job.kind[11:8]
+  kErhaiTraceGpuSyncStart = 27,
+  // a: content, b: outcome[2:0] | reqBaseChanged[3] | reqOverlayChanged[4] | cursorOnlyFlip[5] | bootBackDone[6] | latched[7] | copied[8] | retryPresented[9] | inFlightCount[23:16],
+  // c: Sm8750DpuFlipResult when DPU answered a flip/bootBack call, or ERHAI_TRACE_NO_FLIP_RESULT (0xffffu) when no call ran or no DPU response was received
+  kErhaiTracePresentMeta = 28,
 };
+
+enum {
+  kErhaiPresentFlipped = 0,
+  kErhaiPresentCopied = 1,
+  kErhaiPresentReshowNoLatch = 2,
+  kErhaiPresentNotNeeded = 3,
+  kErhaiPresentUnfinished = 4,
+  kErhaiPresentAborted = 5,
+  kErhaiPresentFailed = 6,
+};
+
+#define ERHAI_TRACE_NO_FLIP_RESULT 0xffffu
+
+static inline uint32_t erhaiPackSwapMeta(uint32_t mask, uint32_t jobKind, int base, int baseOff, int overlay,
+                                         int hasHold, int fenced, int layer1SurfaceChanged) {
+  return (mask & 0xfu) | ((jobKind & 0xfu) << 8) |
+         (base ? (1u << 12) : 0u) | (baseOff ? (1u << 13) : 0u) |
+         (overlay ? (1u << 14) : 0u) | (hasHold ? (1u << 16) : 0u) |
+         (fenced ? (1u << 17) : 0u) | (layer1SurfaceChanged ? (1u << 18) : 0u);
+}
+
+static inline uint32_t erhaiPackGpuSyncStart(int willWait, int hasHold, int isRefresh, uint32_t jobKind) {
+  return (willWait ? 1u : 0u) | (hasHold ? 2u : 0u) | (isRefresh ? 4u : 0u) | ((jobKind & 0xfu) << 8);
+}
+
+static inline uint32_t erhaiPackPresentMeta(uint32_t outcome, int reqBaseChanged, int reqOverlayChanged,
+                                            int cursorOnlyFlip, int bootBackDone, int latched, int copied,
+                                            int retryPresented, uint32_t inFlightCount) {
+  return (outcome & 0x7u) |
+         (reqBaseChanged ? (1u << 3) : 0u) | (reqOverlayChanged ? (1u << 4) : 0u) |
+         (cursorOnlyFlip ? (1u << 5) : 0u) | (bootBackDone ? (1u << 6) : 0u) |
+         (latched ? (1u << 7) : 0u) | (copied ? (1u << 8) : 0u) |
+         (retryPresented ? (1u << 9) : 0u) | ((inFlightCount & 0xffu) << 16);
+}
 
 typedef struct ErhaiTraceEntry {
   uint64_t t;

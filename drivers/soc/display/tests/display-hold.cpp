@@ -7,36 +7,48 @@
 #include "GopCompose.h"
 
 namespace {
+struct EmittedTrace {
+  uint32_t kind, a, b, c;
+};
+
 struct WaitModel {
   bool globalFencesRead = false;
+  uint32_t syncStarts = 0;
+  uint32_t fenceDones = 0;
+  std::vector<EmittedTrace> traces;
   std::vector<uint32_t> armedDeadlines;
   std::vector<uint32_t> waitedFences;
   bool retired = true;
 
   void run(const gopcompose::Job &job, const DisplayHoldTracker &tracker, bool forceTimeout)
   {
-    gopcompose::HoldFenceCover cover{};
-    if (job.holdWatermark) {
-      if (forceTimeout) {
-        retired = false;
-      } else {
-        DisplayHoldFence fences[kDisplayHoldMaxRings]{};
-        uint32_t count = 0;
-        tracker.collectFences(job.holdWatermark, fences, &count);
-        for (uint32_t i = 0; i < count; ++i) {
-          const uint32_t seq = static_cast<uint32_t>(fences[i].seqno);
-          if (!seq) continue;
-          armedDeadlines.push_back(seq);
-          waitedFences.push_back(seq);
-          cover.noteWaited(fences[i].ring, seq);
-        }
-      }
-    }
-    if (cover.needsFence(job, retired)) {
-      globalFencesRead = true;
-      armedDeadlines.push_back(job.fence);
-      waitedFences.push_back(job.fence);
-    }
+    const gopcompose::SyncOutcome sync = gopcompose::runGpuSync(
+        job,
+        [&](uint64_t watermark, auto &&onRingFence, auto &&onDone) {
+          if (forceTimeout) {
+            onDone(true);
+            return;
+          }
+          DisplayHoldFence fences[kDisplayHoldMaxRings]{};
+          uint32_t count = 0;
+          tracker.collectFences(watermark, fences, &count);
+          for (uint32_t i = 0; i < count; ++i)
+            onRingFence(fences[i].ring, static_cast<uint32_t>(fences[i].seqno));
+          onDone(false);
+        },
+        [&](uint32_t fence, bool explicitFence) -> bool {
+          if (explicitFence) globalFencesRead = true;
+          armedDeadlines.push_back(fence);
+          waitedFences.push_back(fence);
+          return true;
+        },
+        []() -> bool { return true; },
+        [&](uint32_t kind, uint32_t a, uint32_t b, uint32_t c) {
+          traces.push_back({kind, a, b, c});
+          if (kind == kErhaiTraceGpuSyncStart) ++syncStarts;
+          else if (kind == kErhaiTraceFenceDone) ++fenceDones;
+        });
+    retired = sync.retired;
   }
 };
 }  // namespace
@@ -93,6 +105,7 @@ int main()
     assert(!m.globalFencesRead);
     assert(m.armedDeadlines.size() == 2 && m.armedDeadlines[0] == 220 && m.armedDeadlines[1] == 7);
     assert(m.waitedFences.size() == 2 && m.waitedFences[0] == 220 && m.waitedFences[1] == 7);
+    assert(m.syncStarts == 1 && m.fenceDones == 1);
     assert(m.retired);
   }
 
@@ -334,6 +347,32 @@ int main()
     gopcompose::SwapSync out{};
     assert(!table.take(400, &out));
     assert(table.take(416, &out) && out.holdWatermark == 77);
+  }
+
+  // 11. Multi-ring hold + uncovered explicit fence still emits exactly one GpuSyncStart and one FenceDone (RFC #563).
+  {
+    DisplayHoldTracker dh;
+    const void *ws = reinterpret_cast<const void *>(0x404);
+    const uint64_t t1 = dh.take(ws, 88);
+    dh.noteSubmit(88, 0, 300);
+    dh.noteSubmit(88, 1, 12);
+    assert(dh.end(ws, 88, t1));
+    gopcompose::Job job;
+    job.kind = gopcompose::Job::kFull;
+    job.content = 42;
+    job.holdWatermark = t1;
+    job.fenced = true;
+    job.fence = 305;  // newer than ring-0 300, so HoldFenceCover::needsFence() also waits on explicit fence 305
+    WaitModel m;
+    m.run(job, dh, false);
+    assert(m.globalFencesRead);
+    assert(m.waitedFences.size() == 3 && m.waitedFences[0] == 300 && m.waitedFences[1] == 12 && m.waitedFences[2] == 305);
+    assert(m.traces.size() == 2);
+    assert(m.traces[0].kind == kErhaiTraceGpuSyncStart && m.traces[0].a == 42 && m.traces[0].b == uint32_t(t1));
+    assert(m.traces[0].c == erhaiPackGpuSyncStart(1, 1, 0, uint32_t(gopcompose::Job::kFull)));
+    assert(m.traces[1].kind == kErhaiTraceFenceDone && m.traces[1].a == 42 && m.traces[1].b == 305 && m.traces[1].c == 7u);
+    assert(m.syncStarts == 1 && m.fenceDones == 1);
+    assert(m.retired);
   }
 
   std::printf("display display-hold host tests passed\n");

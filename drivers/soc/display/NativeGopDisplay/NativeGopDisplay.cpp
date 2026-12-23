@@ -381,7 +381,7 @@ private:
     uint64_t fHardwareScaleRefusals = 0, fHardwareScaledFrames = 0;
     void runJob(const Job &, bool retired, bool covered, bool *flipped);
     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
-    bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied);
+    bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied, bool *cancelled = nullptr);
     void auditDamage(const gopcompose::Plan &, const gopcompose::RowSource &base, bool cached, const Rect &cursorNow);
     void queueRefresh(const Job &);
     static void retainJob(const Job &);
@@ -439,7 +439,7 @@ private:
         FrameStats stats = {};
         uint64_t readNs = 0, convertNs = 0, writeNs = 0;
         bool sample = false, thumb = false;
-        bool aborted = false;
+        bool cancelled = false, failed = false;
     };
     uint64_t fLastLitPerMille, fLastMean, fLastCenter;
     // The boot-time timeline (docs/boot-time.md section 10): the uptime of WindowServer's first frame and of the first frame copied
@@ -602,7 +602,7 @@ private:
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
                  IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
-                 const Rect *cursorOnPanel = nullptr);
+                 const Rect *cursorOnPanel = nullptr, bool *responded = nullptr);
     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
@@ -2272,6 +2272,10 @@ void NativeGopDisplay::program_hardware_gated()
     if (hasHold)
         job.holdWatermark = holdWatermark;
     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
+    ERHAI_TRACE(fTrace, kErhaiTraceSwapMeta, uint32_t(job.content),
+                erhaiPackSwapMeta(layers.mask, uint32_t(job.kind), change.base, change.baseOff, change.overlay,
+                                  hasHold, fenced, change.taken[1] || change.released[1]),
+                swapID);
     if (fenced && job.kind != Job::kNone) {
         const bool fencePending = syncTaken ? !gpuRetired(fence) : (static_cast<int32_t>(retired - fence) < 0);
         if (fencePending)
@@ -2350,8 +2354,10 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
                                const gopcompose::BaseGeometry *geometry, bool keepBase,
                                IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                               const Rect *cursorOnPanel)
+                               const Rect *cursorOnPanel, bool *responded)
 {
+    if (responded)
+        *responded = false;
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
         if (now < fDpuLookupNext)
@@ -2425,6 +2431,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     void *handoff = producerComplete ? reinterpret_cast<void *>(kSm8750DpuFlipProducerComplete) : nullptr;
     if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
         return false;
+    if (responded)
+        *responded = true;
     static unsigned refusals;
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && refusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s%s; copied\n", sm8750DpuFlipResultName(request->result),
@@ -2611,6 +2619,13 @@ bool NativeGopDisplay::overlayOf(IOSurface *surface, int32_t x, int32_t y, gopco
 void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped)
 {
     *flipped = false;
+    const auto emitPresentMeta = [&](uint32_t outcome, bool cursorOnlyFlip, bool dpuResponded, bool bootBackDone,
+                                     bool latched, bool copied, bool retryPresented, uint32_t dpuResult) {
+        const gopcompose::PackedPresentMeta meta = gopcompose::packJobPresentMeta(
+            job, outcome, cursorOnlyFlip, dpuResponded, bootBackDone, latched, copied, retryPresented,
+            __atomic_load_n(&fInFlightCount, __ATOMIC_ACQUIRE), dpuResult);
+        erhaiTraceSlow(fTrace, kErhaiTracePresentMeta, meta.content, meta.b, meta.c);
+    };
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
     if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
@@ -2621,11 +2636,14 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     switch (gopcompose::verdict(job, retired, fRefreshPolicy, fFrameCovered, panelFinished)) {
     case gopcompose::Verdict::NotNeeded:
         fRefreshSkipped++;   // the GPU had finished the frame before its copy read it; the last refresh still runs
+        if (erhaiTraceOn(fTrace))
+            emitPresentMeta(kErhaiPresentNotNeeded, false, false, false, false, false, false, 0);
         return;
     case gopcompose::Verdict::Unfinished: { // the previous composition stays on the panel; the ticks retry (swap_begin_gated)
         ++fUnfinishedTotal;
         setProperty("frames-unfinished", fUnfinishedTotal, 64);
-        bool bootBack = false, preserved = false;
+        bool bootBack = false, preserved = false, bootBackResponded = false, bootBackDone = false;
+        uint32_t bootBackResult = 0;
         if (!job.refresh) {
             fPanel.current = false;   // the next job composes the whole panel
             fUnfinishedJobs++;
@@ -2636,8 +2654,10 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
                 if (fallback.preserve)
                     compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
-                Sm8750DpuFlipRequest request;
-                dpuFlip(nullptr, &request);
+                Sm8750DpuFlipRequest request{};
+                const bool ok = dpuFlip(nullptr, &request, false, nullptr, false, nullptr, nullptr, nullptr, &bootBackResponded);
+                bootBackDone = ok && request.latched != 0;
+                bootBackResult = request.result;
                 setFlippedSurface(nullptr, {});
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
@@ -2653,6 +2673,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         erhaiTrace(fTrace, kErhaiTraceUnfinished, uint32_t(job.content), job.refresh ? fNeedFence : job.fence,
                    (job.refresh ? 1u : 0u) | (bootBack ? 2u : 0u) | (preserved ? 4u : 0u) |
                    (uint32_t(fUnfinishedTotal) << 8));
+        if (erhaiTraceOn(fTrace))
+            emitPresentMeta(kErhaiPresentUnfinished, false, bootBackResponded, bootBackDone, false, false, false, bootBackResult);
         __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
         return;
     }
@@ -2683,12 +2705,14 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                                            gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue),
                                            fHwCursor);
     Sm8750DpuFlipRequest request{};
-    bool copied = false, latched = false;
+    const bool flipCursorOnly = plan.cursorOnlyFlip;
+    bool dpuResponded = false;
+    bool copied = false, latched = false, composeCancelled = false;
     if (plan.tryFlip) {
         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
         const bool flipOk = dpuFlip(plan.cursorOnlyFlip ? nullptr : base, &request, frameCovered,
                                     (!plan.cursorOnlyFlip && scaled) ? &geometry : nullptr,
-                                    plan.cursorOnlyFlip, cursor, &o, &onPanel);
+                                    plan.cursorOnlyFlip, cursor, &o, &onPanel, &dpuResponded);
         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
                    request.latchUs);
         if (flipOk) {
@@ -2712,9 +2736,12 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         else if (plan.damage && !plan.count)
             fDamageNothing++;
     }
-    if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
+    if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied, &composeCancelled)) {   // a refresh a swap cut short
         fRefreshAborts++;
         gopcompose::abortedJob(fPanel, plan, onPanel);
+        if (erhaiTraceOn(fTrace))
+            emitPresentMeta(gopcompose::composeAbortOutcome(composeCancelled), flipCursorOnly, dpuResponded,
+                            false, false, false, false, request.result);
         return;
     }
     if (fAuditFailedNow) {   // the region left out a pixel that changed: damage off, the whole panel now
@@ -2725,13 +2752,27 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                plan.frameRect.x, plan.frameRect.y, plan.frameRect.w, plan.frameRect.h, fAuditX, fAuditY, fAuditShown, fAuditWanted,
                fAuditBad, fAuditCount, onPanel.x, onPanel.y, onPanel.w, onPanel.h);
         plan = gopcompose::planJob(fPanel, job, onPanel, whole, false);
-        if (compose(plan, job, base, cursor, o, onPanel, &copied)) return;
+        if (compose(plan, job, base, cursor, o, onPanel, &copied, &composeCancelled)) {
+            if (erhaiTraceOn(fTrace))
+                emitPresentMeta(gopcompose::composeAbortOutcome(composeCancelled), flipCursorOnly, dpuResponded,
+                                false, false, false, false, request.result);
+            return;
+        }
     }
     if (!*flipped && plan.full && plan.count)
         fLastFullCompose = jobStart;
+    bool bootBackDone = false;
     if (!*flipped && plan.count) {
         if (plan.bootBack && (fDpu || fPanel.flipped)) { // Count the copy only after the boot target is back on the panel.
-            if (!dpuFlip(nullptr, &request)) return;
+            bool bootBackResponded = false;
+            const bool bootBackOk = dpuFlip(nullptr, &request, false, nullptr, false, nullptr, nullptr, nullptr, &bootBackResponded);
+            dpuResponded = bootBackResponded;
+            if (!bootBackOk) {
+                if (erhaiTraceOn(fTrace))
+                    emitPresentMeta(kErhaiPresentFailed, flipCursorOnly, dpuResponded, false, false, copied, false, request.result);
+                return;
+            }
+            bootBackDone = request.latched != 0;
             setFlippedSurface(nullptr, {});
         }
         if (job.flip && (plan.full || plan.damage) && !job.refresh) {
@@ -2750,7 +2791,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
     // One count per content generation, including a previously unfinished frame's successful retry.
     // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
-    if ((latched || copied) && job.content && job.content != fPresentedContent) {
+    const bool newPresented = gopcompose::isNewPresentation(job, fPresentedContent, latched, copied);
+    if (newPresented) {
         fPresentedContent = job.content;
         ++fPresented;
         uint64_t latchAbs = 0;
@@ -2763,10 +2805,16 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
         erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u,
                    static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
+        if (erhaiTraceOn(fTrace))
+            emitPresentMeta(gopcompose::terminalOutcome(*flipped, latched, copied, plan.count), flipCursorOnly,
+                            dpuResponded, bootBackDone, latched, copied, job.refresh, request.result);
         if (latched) ++fPresentedFlips; else ++fPresentedCopies;
         setProperty("frames-shown", fPresented, 64);
         setProperty("frames-flipped", fPresentedFlips, 64);
         setProperty("frames-copied", fPresentedCopies, 64);
+    } else if (erhaiTraceOn(fTrace)) {
+        emitPresentMeta(gopcompose::terminalOutcome(*flipped, latched, copied, plan.count), flipCursorOnly,
+                        dpuResponded, bootBackDone, latched, copied, false, request.result);
     }
 }
 
@@ -2939,55 +2987,30 @@ void NativeGopDisplay::copyLoop()
                 fAbSwitches++;
             }
         }
-        bool answered = false;   // a fence was waited for (the trace's bit 1)
-        bool retired = true;
-        bool covered = false;
-        uint32_t tracedFence = job.fence;
-        bool tracedFenced = job.fenced;
-        gopcompose::HoldFenceCover holdCover{};
-        if (job.holdWatermark) {
-            DisplayHoldWaitResult holdRes{};
-            const IOReturn holdStatus = waitGpuHold(job.holdWatermark, &holdRes);
-            if (holdStatus == kIOReturnSuccess) {
-                if (holdRes.fenceCount) {
-                    tracedFenced = true;
-                    for (uint32_t fi = 0; fi < holdRes.fenceCount; ++fi) {
-                        const uint32_t ringFence = static_cast<uint32_t>(holdRes.fences[fi].seqno);
-                        if (!ringFence)
-                            continue;
-                        tracedFence = ringFence;
-                        if (job.kind != Job::kNone && !gpuRetired(ringFence))
-                            armGpuFenceDeadline(ringFence);
-                        answered = true;
-                        if (!gopfence::drawable(waitGpuFence(ringFence)))
-                            retired = false;
-                        holdCover.noteWaited(holdRes.fences[fi].ring, ringFence);
-                    }
-                    if (answered && retired)
-                        covered = true;
+        const gopcompose::SyncOutcome sync = gopcompose::runGpuSync(
+            job,
+            [&](uint64_t watermark, auto &&onRingFence, auto &&onDone) {
+                DisplayHoldWaitResult holdRes{};
+                const IOReturn holdStatus = waitGpuHold(watermark, &holdRes);
+                if (holdStatus == kIOReturnSuccess) {
+                    for (uint32_t fi = 0; fi < holdRes.fenceCount; ++fi)
+                        onRingFence(holdRes.fences[fi].ring, static_cast<uint32_t>(holdRes.fences[fi].seqno));
+                    onDone(false);
+                } else if (holdStatus == kIOReturnTimeout || holdRes.timedOut) {
+                    onDone(true);
                 }
-            } else if (holdStatus == kIOReturnTimeout || holdRes.timedOut) {
-                answered = true;
-                retired = false;
-                covered = false;
-            }
-        }
-        if (holdCover.needsFence(job, retired)) {
-            tracedFenced = true;
-            tracedFence = job.fence;
-            if (job.holdWatermark && job.kind != Job::kNone && !gpuRetired(job.fence))
-                armGpuFenceDeadline(job.fence);
-            answered = true;
-            if (!gopfence::drawable(waitGpuFence(job.fence)))
-                retired = false;
-            covered = answered && retired;
-        }
-        erhaiTrace(fTrace, kErhaiTraceFenceDone, uint32_t(job.content), tracedFence,
-                   (retired ? 1u : 0u) | (answered ? 2u : 0u) | (tracedFenced ? 4u : 0u) | (job.refresh ? 8u : 0u));
+            },
+            [&](uint32_t fence, bool explicitFence) -> bool {
+                if ((!explicitFence || job.holdWatermark) && job.kind != Job::kNone && !gpuRetired(fence))
+                    armGpuFenceDeadline(fence);
+                return gopfence::drawable(waitGpuFence(fence));
+            },
+            [&]() -> bool { return erhaiTraceOn(fTrace); },
+            [&](uint32_t kind, uint32_t a, uint32_t b, uint32_t c) { erhaiTraceSlow(fTrace, kind, a, b, c); });
         bool flipped = false;
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
-        runJob(job, retired, covered, &flipped);
+        runJob(job, sync.retired, sync.covered, &flipped);
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
@@ -3398,14 +3421,14 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         if (line) IOFree(line, lineBytes);
         if (scratch) IOFree(scratch, scratchBytes);
         if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
-        result->aborted = true;
+        result->failed = true;
         return;
     }
     uint64_t mark = mach_absolute_time();
     for (int32_t y = r.y; y < r.bottom(); y++) {
         if (r.empty()) break;
         if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
-            result->aborted = true;
+            result->cancelled = true;
             break;
         }
         uint32_t count = 0;
@@ -3461,9 +3484,11 @@ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 // panel is a frame: its time, statistics and thumbnail are the periodic line's; a cursor plan redraws the cursor's old and new
 // rectangles only (the cursor line's time). A refresh stops at the next row when a swap asks (fAbortSerial): true then.
 bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOSurface *base, IOSurface *cursor,
-                               const gopcompose::Overlay &o, const Rect &onPanel, bool *copied)
+                               const gopcompose::Overlay &o, const Rect &onPanel, bool *copied, bool *cancelled)
 {
     *copied = false;
+    if (cancelled)
+        *cancelled = false;
     if (!fScanout || !plan.count || !ensureBuffers())
         return true;
     const bool full = plan.full, refresh = job.refresh;
@@ -3543,7 +3568,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     const bool sample = full && (!refresh || thumb);
     const uint64_t width = fVideo.v_width, height = fVideo.v_height;
     const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
-    bool aborted = false;
+    bool anyCancelled = false, anyFailed = false;
     unsigned workerCount = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
     if (workerCount < 1 || workerCount > 6)
         workerCount = 4;
@@ -3617,8 +3642,10 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         stats.blue += result.stats.blue;
         if (result.stats.centre || (stats.centre == 0 && result.stats.samples))
             stats.centre = result.stats.centre;
-        aborted |= result.aborted;
+        anyCancelled |= result.cancelled;
+        anyFailed |= result.failed;
     }
+    const bool aborted = anyCancelled || anyFailed;
     if (sample && !aborted) {
         // The workers have now written every row.  Read the completed panel rows so the
         // statistic describes exactly what the framebuffer contains, independent of the
@@ -3631,8 +3658,11 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     }
     if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
         auditDamage(plan, baseRows, baseMap.cached, onPanel);
-    if (aborted)   // no statistics, no thumbnail (it is taken again)
+    if (aborted) {   // no statistics, no thumbnail (it is taken again)
+        if (cancelled)
+            *cancelled = gopcompose::composeWasCancelled(anyCancelled, anyFailed);
         return true;
+    }
     *copied = bandCount != 0;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);

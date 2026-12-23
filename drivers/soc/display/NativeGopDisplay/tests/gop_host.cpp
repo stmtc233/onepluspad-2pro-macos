@@ -514,6 +514,7 @@ static void testJobs()
   Job displaced, j1, j2, r;
   j1.kind = Job::kFull;
   j1.base = A;
+  j1.baseChanged = true;
   j1.serial = 1;
   j1.fenced = true;
   j1.fence = 10;
@@ -526,9 +527,11 @@ static void testJobs()
   j2.kind = Job::kCursor;
   j2.base = A;
   j2.overlay = K;
+  j2.overlayChanged = true;
   j2.serial = 3;
   CHECK(offer(slot, j2, &displaced) == Offer::Merged && displaced.serial == 1);
-  CHECK(slot.job.kind == Job::kFull && slot.job.overlay == K && slot.job.serial == 3 && slot.job.fenced && slot.job.fence == 10 && !slot.job.refresh);
+  CHECK(slot.job.kind == Job::kFull && slot.job.overlay == K && slot.job.serial == 3 && slot.job.fenced && slot.job.fence == 10 && !slot.job.refresh &&
+        slot.job.baseChanged && slot.job.overlayChanged);
   Slot refreshSlot;
   offer(refreshSlot, r, &displaced);
   Job r2 = r;
@@ -754,22 +757,24 @@ static void testRefresh()
   w.surface[0] = &a;
   LayerChange ch;
   Job job = pipe.swapJob(w, true, 5, false, &ch);
-  CHECK(job.kind == Job::kFull && job.serial == 1 && job.fenced && job.fence == 5 && job.base == &a && pipe.refreshLeft == kRefreshTicks);
+  CHECK(job.kind == Job::kFull && job.serial == 1 && job.fenced && job.fence == 5 && job.base == &a &&
+        job.baseChanged && !job.overlayChanged && pipe.refreshLeft == kRefreshTicks);
   pipe.pending = true;
   Job r;
   CHECK(!pipe.refreshJob(&r) && pipe.refreshLeft == kRefreshTicks && !pipe.forcedRefreshJob(&r));   // nothing while a swap waits
   pipe.swapDone(false);
-  CHECK(pipe.refreshJob(&r) && r.refresh && !r.last && r.kind == Job::kFull && r.serial == 2 && !r.fenced && !r.flip);
+  CHECK(pipe.refreshJob(&r) && r.refresh && !r.last && r.kind == Job::kFull && r.serial == 2 && !r.fenced && !r.flip && !r.baseChanged);
   w = {};
   w.mask = 2;
   w.surface[1] = &k;
   w.x1 = 5;
   job = pipe.swapJob(w, false, 0, false, &ch);
-  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 && pipe.refreshLeft == kRefreshTicks - 1);
+  CHECK(job.kind == Job::kCursor && job.overlay == &k && job.base == &a && job.x1 == 5 &&
+        !job.baseChanged && job.overlayChanged && pipe.refreshLeft == kRefreshTicks - 1);
   w = {};
   w.mask = 4;   // layer 2 only: no job
   job = pipe.swapJob(w, false, 0, false, &ch);
-  CHECK(job.kind == Job::kNone && job.serial == 0 && ch.other);
+  CHECK(job.kind == Job::kNone && job.serial == 0 && !job.baseChanged && !job.overlayChanged && ch.other);
   pipe.swapDone(true);   // a flipped frame: no refresh copies
   CHECK(pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && pipe.forcedRefreshJob(&r) && r.last);
   CHECK(!pipe.retryJob(false, &r) && pipe.retryJob(true, &r) && r.refresh && r.last && r.base == &a);
@@ -777,7 +782,7 @@ static void testRefresh()
   w.mask = 1;   // layer 0 off: a full job (black), the countdown ends
   pipe.refreshLeft = 7;
   job = pipe.swapJob(w, false, 0, false, &ch);
-  CHECK(job.kind == Job::kFull && !job.base && pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && !pipe.forcedRefreshJob(&r));
+  CHECK(job.kind == Job::kFull && !job.base && job.baseChanged && pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && !pipe.forcedRefreshJob(&r));
 }
 
 // --------------------------------------------------------------------------------------------------------------------- damage
@@ -2359,6 +2364,87 @@ static void testFrameInfo()
     CHECK(count == 5 && mask == 0);
 }
 
+static void testPhase0ProductionMeta()
+{
+  int a, k;
+  const void *A = &a, *K = &k;
+  Pipeline pipe;
+  SwapLayers baseSwap{};
+  baseSwap.mask = 1u;
+  baseSwap.surface[0] = A;
+  LayerChange ch{};
+  Job jBase = pipe.swapJob(baseSwap, true, 1, false, &ch);
+  CHECK(jBase.baseChanged && !jBase.overlayChanged);
+
+  SwapLayers curSwap{};
+  curSwap.mask = 2u;
+  curSwap.surface[1] = K;
+  Job jCur = pipe.swapJob(curSwap, true, 2, false, &ch);
+  CHECK(!jCur.baseChanged && jCur.overlayChanged);
+
+  // Merged base + cursor job retains BOTH requested-layer provenance bits in production packJobPresentMeta.
+  Job merged = mergeJobs(jBase, jCur);
+  CHECK(merged.baseChanged && merged.overlayChanged);
+  uint64_t presentedContent = 0;
+  CHECK(isNewPresentation(merged, presentedContent, true, false));
+  const PackedPresentMeta mMerged = packJobPresentMeta(
+      merged, terminalOutcome(true, true, false, 1), false, true, false, true, false, false, 3, 0);
+  CHECK(mMerged.content == uint32_t(merged.content));
+  CHECK((mMerged.b & 0x7u) == kErhaiPresentFlipped);
+  CHECK((mMerged.b & (1u << 3)) != 0);   // reqBaseChanged
+  CHECK((mMerged.b & (1u << 4)) != 0);   // reqOverlayChanged
+  CHECK((mMerged.b & (1u << 5)) == 0);   // !cursorOnlyFlip
+  CHECK((mMerged.b & (1u << 7)) != 0);   // latched
+  CHECK((mMerged.b & (1u << 9)) == 0);   // !retryPresented
+  CHECK(((mMerged.b >> 16) & 0xffu) == 3u);
+  CHECK(mMerged.c == 0u);
+  // Single-layer negative control: cursor-only job sets reqOverlayChanged without reqBaseChanged.
+  const PackedPresentMeta mCurOnly = packJobPresentMeta(
+      jCur, terminalOutcome(true, true, false, 0), true, true, false, true, false, false, 1, 0);
+  CHECK((mCurOnly.b & (1u << 3)) == 0 && (mCurOnly.b & (1u << 4)) != 0 && (mCurOnly.b & (1u << 5)) != 0);
+
+  // Unfinished base -> retryJob sets retryPresented=1 (newPresented && job.refresh), clears reqBase/Overlay,
+  // and subsequent periodic refresh on the same presented content sets newPresented=false (retryPresented=0).
+  Job retry{};
+  CHECK(pipe.retryJob(true, &retry) && retry.refresh && !retry.baseChanged && !retry.overlayChanged);
+  CHECK(isNewPresentation(retry, presentedContent, false, true));
+  const bool retryPres = isNewPresentation(retry, presentedContent, false, true) && retry.refresh;
+  CHECK(retryPres);
+  const PackedPresentMeta mRetry = packJobPresentMeta(
+      retry, terminalOutcome(false, false, true, 1), false, false, false, false, true, retryPres, 0, 0);
+  CHECK((mRetry.b & 0x7u) == kErhaiPresentCopied);
+  CHECK((mRetry.b & (1u << 3)) == 0 && (mRetry.b & (1u << 4)) == 0);
+  CHECK((mRetry.b & (1u << 8)) != 0 && (mRetry.b & (1u << 9)) != 0);
+  CHECK(mRetry.c == ERHAI_TRACE_NO_FLIP_RESULT);
+  presentedContent = retry.content;
+  CHECK(!isNewPresentation(retry, presentedContent, false, true));
+
+  // Compose termination reason: genuine cancellation vs allocation/mapping failure vs concurrent both (failure wins).
+  CHECK(composeAbortOutcome(composeWasCancelled(true, false)) == kErhaiPresentAborted);
+  CHECK(composeAbortOutcome(composeWasCancelled(false, true)) == kErhaiPresentFailed);
+  CHECK(composeAbortOutcome(composeWasCancelled(true, true)) == kErhaiPresentFailed);
+  CHECK(composeAbortOutcome(composeWasCancelled(false, false)) == kErhaiPresentFailed);
+
+  // Terminal outcome matrix: Flipped, ReshowNoLatch, Copied, NotNeeded, Failed.
+  CHECK(terminalOutcome(true, true, false, 1) == kErhaiPresentFlipped);
+  CHECK(terminalOutcome(true, false, false, 1) == kErhaiPresentReshowNoLatch);
+  CHECK(terminalOutcome(false, false, true, 1) == kErhaiPresentCopied);
+  CHECK(terminalOutcome(false, false, false, 0) == kErhaiPresentNotNeeded);
+  CHECK(terminalOutcome(false, false, false, 1) == kErhaiPresentFailed);
+
+  // Absent DPU response (missing service or transport failure) produces ERHAI_TRACE_NO_FLIP_RESULT even if result==0,
+  // whereas an explicit DPU refusal (e.g., 10) is preserved; bootBackDone bit distinguishes latched vs unlatched bootBack.
+  const PackedPresentMeta mNoResp = packJobPresentMeta(
+      jBase, kErhaiPresentCopied, false, false, false, false, true, false, 1, 0);
+  CHECK(mNoResp.c == ERHAI_TRACE_NO_FLIP_RESULT && (mNoResp.b & (1u << 6)) == 0);
+  const PackedPresentMeta mRefused = packJobPresentMeta(
+      jBase, kErhaiPresentFailed, false, true, false, false, true, false, 1, 10);
+  CHECK(mRefused.c == 10u && (mRefused.b & (1u << 6)) == 0);
+  const PackedPresentMeta mBootLatched = packJobPresentMeta(
+      jBase, kErhaiPresentCopied, false, true, true, false, true, false, 1, 0);
+  CHECK(mBootLatched.c == 0u && (mBootLatched.b & (1u << 6)) != 0);
+}
+
 int main()
 {
     testPresentationContent();
@@ -2384,6 +2470,7 @@ int main()
   testSimulation();
   testStartFill();
   testSharedPrepare();
+  testPhase0ProductionMeta();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }
