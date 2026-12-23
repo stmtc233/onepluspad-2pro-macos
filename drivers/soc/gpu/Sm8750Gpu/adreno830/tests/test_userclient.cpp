@@ -900,7 +900,7 @@ int main()
     /* M10 locks: a BO from the BO pool (and back to it) under the submit object's Memory lock, the submission under its Ring lock, never
      * both. A BO outside the pool touches nothing the cores share: its allocation (the contiguous attempt, the scattered fallback), its
      * write-combining and its release run without the Memory lock, so another client's surface-sized allocation (int-152: 90-130 ms of
-     * page attribute changes) never holds up the render server's BoAlloc/BoImport/BoFree; an import still takes it. No pool here. */
+     * page attribute changes) never holds up the render server's BoAlloc/BoImport/BoFree; imports run outside it too. No pool here. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         static int depth[2],taken[2],deepest;
@@ -930,8 +930,8 @@ int main()
               gPagesOutside==4 && !allocUnder && !gPagesUnder);
         void *task=reinterpret_cast<void *>(0x77);
         NativeAdrenoAbiBoImport ir{0x30000000,2*4096};NativeAdrenoAbiBoAllocReply im{};
-        CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess && taken[1]==4);   /* an import: under the lock */
-        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && taken[1]==5 && gPagesOutside==6 && !gPagesUnder &&
+        CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess && taken[1]==3);   /* an import: outside the lock */
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && taken[1]==3 && gPagesOutside==6 && !gPagesUnder &&
               !depth[0] && !depth[1] && deepest==1);
         fixture.allocation_hook=nullptr;gMemoryDepth=nullptr;
         CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);

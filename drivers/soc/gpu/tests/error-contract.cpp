@@ -21,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <thread>
 #include <vector>
 
 #define CHECK(x) do { \
@@ -539,11 +540,103 @@ void testGbifScacheReadback()
 
 }  // namespace
 
+void testImportOutsideMemoryLock()
+{
+    Rig r;
+    setupRig(r);
+
+    static std::atomic<int> memoryDepth{0}, memoryTakes{0};
+    memoryDepth.store(0, std::memory_order_relaxed);
+    memoryTakes.store(0, std::memory_order_relaxed);
+    const NativeAdrenoSubmitLocks locks{
+        nullptr,
+        [](void *, NativeAdrenoSubmitLock which) {
+            if (which == NativeAdrenoSubmitLockMemory) {
+                CHECK(memoryDepth.fetch_add(1, std::memory_order_relaxed) == 0);
+                memoryTakes.fetch_add(1, std::memory_order_relaxed);
+            }
+        },
+        [](void *, NativeAdrenoSubmitLock which) {
+            if (which == NativeAdrenoSubmitLockMemory) {
+                CHECK(memoryDepth.fetch_sub(1, std::memory_order_relaxed) == 1);
+            }
+        },
+    };
+    CHECK(r.submit.attachLocks(&locks) == kIOReturnSuccess);
+
+    NativeAdrenoUserClient ucA, ucB;
+    CHECK(ucA.open(NativeAdrenoAbiVersion, &r.vm, &r.submit, &r.ring, 32, 36) == kIOReturnSuccess);
+    CHECK(ucB.open(NativeAdrenoAbiVersion, &r.vm, &r.submit, &r.ring, 32, 36) == kIOReturnSuccess);
+    CHECK(ucA.setScope(0, kWin0Base, kWinSize) == kIOReturnSuccess);
+    CHECK(ucB.setScope(1 * NativeAdrenoAbiMaxQueues, kWin1Base, kWinSize) == kIOReturnSuccess);
+
+    void *taskA = reinterpret_cast<void *>(0x101);
+    void *taskB = reinterpret_cast<void *>(0x102);
+
+    // Task import and free must not acquire the global Memory lock.
+    NativeAdrenoAbiBoImport req{0x30000000, 2 * 4096};
+    NativeAdrenoAbiBoAllocReply rep{};
+    CHECK(ucA.importBo(&req, taskA, &rep) == kIOReturnSuccess && rep.handle);
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+    NativeAdrenoAbiBoFree freeReq{rep.handle};
+    CHECK(ucA.freeBo(&freeReq) == kIOReturnSuccess);
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+
+    // Scanout import and free must not acquire the global Memory lock.
+    IOMemoryDescriptor *scanoutDesc = IOMemoryDescriptor::withAddressRange(
+        0x40000000, 4 * 4096, kIODirectionInOut | kIOMemoryMapperNone, taskA);
+    CHECK(scanoutDesc != nullptr);
+    const NativeAdrenoScanoutMapping scanout{taskA, 0x40000000, 4 * 4096, scanoutDesc};
+    ucA.setScanout(&scanout);
+    NativeAdrenoAbiBoImport scanReq{0x40000000, 2 * 4096};
+    CHECK(ucA.importBo(&scanReq, taskA, &rep) == kIOReturnSuccess && rep.handle);
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+    freeReq.handle = rep.handle;
+    CHECK(ucA.freeBo(&freeReq) == kIOReturnSuccess);
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+    ucA.setScanout(nullptr);
+    scanoutDesc->release();
+
+    // Failed import keeps per-object stage and still skips the global Memory lock.
+    fixture.prepare_fail = true;
+    CHECK(ucA.importBo(&req, taskA, &rep) == kIOReturnIOError && !rep.handle);
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+    {
+        NativeAdrenoMemory direct;
+        CHECK(direct.importTask(taskA, 0x30000000, 4096, 36, 4096) == kIOReturnIOError);
+        CHECK(direct.lastImportStage() == 15u);
+    }
+    fixture.prepare_fail = false;
+
+    // Concurrent imports and frees on independent connections run without the Memory lock.
+    auto worker = [](NativeAdrenoUserClient *uc, void *task, uint64_t addr) {
+        for (int i = 0; i < 64; ++i) {
+            NativeAdrenoAbiBoImport r{addr + uint64_t(i) * 4096, 2 * 4096};
+            NativeAdrenoAbiBoAllocReply out{};
+            CHECK(uc->importBo(&r, task, &out) == kIOReturnSuccess && out.handle);
+            NativeAdrenoAbiBoFree f{out.handle};
+            CHECK(uc->freeBo(&f) == kIOReturnSuccess);
+        }
+    };
+    std::thread tA(worker, &ucA, taskA, uint64_t(0x50000000));
+    std::thread tB(worker, &ucB, taskB, uint64_t(0x60000000));
+    tA.join();
+    tB.join();
+    CHECK(memoryTakes.load(std::memory_order_relaxed) == 0);
+    CHECK(memoryDepth.load(std::memory_order_relaxed) == 0);
+
+    CHECK(ucA.releaseAll(&r.ringClock, 0) == kIOReturnSuccess);
+    CHECK(ucB.releaseAll(&r.ringClock, 0) == kIOReturnSuccess);
+    CHECK(r.submit.attachLocks(nullptr) == kIOReturnSuccess);
+    teardownRig(r);
+}
+
 int main()
 {
     testFenceRollover();
     testWireCancellation();
+    testImportOutsideMemoryLock();
     testGbifScacheReadback();
-    std::printf("PASS: gpu error-contract (fence rollover UINT32_MAX->1, wire cancellation, GBIF scache readback)\n");
+    std::printf("PASS: gpu error-contract (fence rollover UINT32_MAX->1, wire cancellation, import outside Memory lock, GBIF scache readback)\n");
     return 0;
 }

@@ -133,6 +133,7 @@ class NativeAdrenoMemory final {
     bool read_only_=false,device_=false,live_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
+    uint32_t import_stage_=0;
     const volatile uint32_t *cancel_=nullptr;
     IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool);
     void *mapping_=nullptr;
@@ -174,6 +175,7 @@ public:
     static bool unmappedUser();
     static NativeAdrenoBackingTotals backingTotals();
     NativeAdrenoMemoryFailure lastFailure() const {return failure_;}
+    uint32_t lastImportStage() const {return import_stage_;}
     bool unmapped() const {return unmapped_;}
     IOBufferMemoryDescriptor *retainVmCpuDescriptor();
     /* allocate()'s pool step alone: the bytes from the BO pool, or kIOReturnNoResources without a pool or room in it (nothing else

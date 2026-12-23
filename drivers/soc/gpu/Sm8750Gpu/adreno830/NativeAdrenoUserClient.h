@@ -82,7 +82,7 @@ enum NativeAdrenoAllocWhy : uint8_t {
     NativeAdrenoAllocWhyMemory,        /* a bytes, b status, c the pool's free bytes, d its largest free extent, e bytes the pool keeps for
                                         * the render server (0: none kept); no pool room and XNU gave no (contiguous) pages, or the fill */
     NativeAdrenoAllocWhyWriteCombine,  /* a bytes, b status: the pages' write-combined attribute */
-    NativeAdrenoAllocWhyImport,        /* a bytes, b status, c the import's stage (native_adreno_import_stage), d the address */
+    NativeAdrenoAllocWhyImport,        /* a bytes, b status, c the import's stage (NativeAdrenoMemory::lastImportStage()), d the address */
 };
 struct NativeAdrenoAllocRefusal {uint8_t why;uint32_t method;uint64_t a,b,c,d,e;NativeAdrenoMemoryFailure failure{};};
 struct NativeAdrenoResidencyUsage {

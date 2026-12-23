@@ -254,9 +254,9 @@ static void accountBacking(size_t bytes,bool unmapped)
 }
 static bool outputWidth(unsigned bits)
 {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
-/* Where the last import stopped (10..19, 19 = done), and for a refused page the physical address and offset: the board log shows them. */
+/* For a refused import page, the physical address and offset: the board log shows them. */
 enum : IOReturn {kNativeAdrenoProtectionFailure=2};   /* KERN_PROTECTION_FAILURE, as prepare() reports a range that cannot be wired for writing */
-extern "C" {volatile uint32_t native_adreno_pool_mib=0,native_adreno_pool_status=0;volatile uint32_t native_adreno_import_stage;volatile uint64_t native_adreno_import_fail_pa,native_adreno_import_fail_offset;}
+extern "C" {volatile uint32_t native_adreno_pool_mib=0,native_adreno_pool_status=0;volatile uint64_t native_adreno_import_fail_pa,native_adreno_import_fail_offset;}
 /* The pool (see reservePool): a free list of page extents over one contiguous block; best fit, neighbours merged on release. */
 extern "C" {volatile uint32_t native_adreno_pool_stats[8];}
 /* The pool's write-combine (writeCombinePool): bit 31 once tried, the low bits its status. */
@@ -908,32 +908,32 @@ static IOMemoryDescriptor *importRange(uint64_t address,size_t bytes,IODirection
 {
     const IOOptionBits options=static_cast<IOOptionBits>(direction)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     IOMemoryDescriptor *range=IOMemoryDescriptor::withAddressRange(address,bytes,options|kIOMemoryPersistent,static_cast<task_t>(task));
-    if(range) {native_adreno_import_persistent[0]=native_adreno_import_persistent[0]+1;return range;}
+    if(range) {__atomic_fetch_add(&native_adreno_import_persistent[0],1u,__ATOMIC_RELAXED);return range;}
     range=IOMemoryDescriptor::withAddressRange(address,bytes,options,static_cast<task_t>(task));
-    if(range)native_adreno_import_persistent[1]=native_adreno_import_persistent[1]+1;
+    if(range)__atomic_fetch_add(&native_adreno_import_persistent[1],1u,__ATOMIC_RELAXED);
     return range;
 }
 IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes,unsigned bits,size_t budget)
 {
-    native_adreno_import_stage=10;
+    import_stage_=10;
     failure_={"import-busy",kIOReturnBusy};
     if(descriptor_ || parts_ || imported_ || spans_ || quarantined_)return kIOReturnBusy;
-    native_adreno_import_stage=11;
+    import_stage_=11;
     failure_={"import-validate",kIOReturnBadArgument};
     if(!task || !address || (address&4095) || !bytes || (bytes&4095) || address>UINT64_MAX-bytes || !outputWidth(bits) ||
         !budget || budget>NativeAdrenoMemoryMaxBytes)return kIOReturnBadArgument;
-    native_adreno_import_stage=12;
+    import_stage_=12;
     if(bytes>budget) {failure_={"import-budget",kIOReturnNoResources};return kIOReturnNoResources;}
     NativeAdrenoCpuState cpu{};
-    native_adreno_import_stage=13;
+    import_stage_=13;
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);
     if(status!=kIOReturnSuccess) {failure_={"import-cpu-abi",status};return status;}
     const uint64_t limit=UINT64_C(1)<<bits;
     imported_=importRange(address,bytes,kIODirectionInOut,task);
-    native_adreno_import_stage=14;
+    import_stage_=14;
     failure_={"import-descriptor-create",kIOReturnNoMemory};
     if(!imported_)return kIOReturnNoMemory;
-    native_adreno_import_stage=15;
+    import_stage_=15;
     failure_.stage="import-prepare";
     status=imported_->prepare();
     if(status==kNativeAdrenoProtectionFailure) {
@@ -949,10 +949,10 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     if(status!=kIOReturnSuccess) {failure_.status=status;imported_->release();imported_=nullptr;return status;}
     prepared_=true;bytes_=bytes;
     status=kIOReturnUnsupported;
-    native_adreno_import_stage=16;
+    import_stage_=16;
     failure_.stage="import-layout";
     if(imported_->getLength()!=bytes)goto failed;
-    native_adreno_import_stage=17;
+    import_stage_=17;
     failure_.stage="import-span-metadata";
     span_capacity_=bytes/4096;
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
@@ -964,14 +964,16 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
         const bool tierAlias=tierOwnsPhysical(physical);
         if(tierAlias)noteTierRequest(NativeAdrenoTierImportDenied);
         if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical || tierAlias)
-            {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
+            {import_stage_=18;
+             __atomic_store_n(&native_adreno_import_fail_pa,physical,__ATOMIC_RELAXED);
+             __atomic_store_n(&native_adreno_import_fail_offset,offset,__ATOMIC_RELAXED);
              status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
             spans_[span_count_-1].bytes+=4096;
         else spans_[span_count_++]={offset,physical,4096};
     }
-    native_adreno_import_stage=19;
-    native_adreno_pool_stats[7]=native_adreno_pool_stats[7]+(uint32_t)span_count_;
+    import_stage_=19;
+    __atomic_fetch_add(&native_adreno_pool_stats[7],(uint32_t)span_count_,__ATOMIC_RELAXED);
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_add(&importBytes,bytes,__ATOMIC_RELAXED);live_import_=true;
     failure_={};return kIOReturnSuccess;
 failed:

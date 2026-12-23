@@ -30,7 +30,7 @@ static void freeBo(Path &path,uint64_t handle)
 {
     const auto *memory=path.client.memoryOf(handle);
     CHECK(memory);
-    const bool lockMemory=memory->sharedBacking() || memory->imported() || memory->scanout();
+    const bool lockMemory=memory->sharedBacking();
     const int before=memoryTaken;
     const NativeAdrenoAbiBoFree request{handle};
     CHECK(path.client.freeBo(&request)==kIOReturnSuccess);

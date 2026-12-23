@@ -166,16 +166,21 @@ public:
     uint64_t address=0,bytes=0,physical_base=0;unsigned options=0;
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,unsigned options,task_t task) {
         if(!task || task==kernel_task || !(options&kIOMemoryMapperNone))std::abort();
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
         if(fixture.allocation_fail)return nullptr;
         auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;d->physical_base=fixture.next_physical;
         fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
     }
-    IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
-    IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
-    void release() {--fixture.imports_live;delete this;}
+    IOReturn prepare() {
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+        ++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;
+    }
+    IOReturn complete() {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
+    void release() {std::lock_guard<std::recursive_mutex> guard(fixtureLock());--fixture.imports_live;delete this;}
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
         ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
     }
 };

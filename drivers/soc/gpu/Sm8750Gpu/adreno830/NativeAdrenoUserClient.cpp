@@ -34,7 +34,6 @@ extern "C" int proc_selfpid(void);
 #define MAP_REFUSE(why,status,a,b,c,d) refuseMap(NativeAdrenoMapWhy##why,status,a,b,c,d)
 /* UniXNU-piano (2026-11-12): a BoAlloc's or BoImport's refusal records why (NativeAdrenoAllocWhy, lastAllocRefusal) the same way. */
 #define ALLOC_REFUSE(why,method,status,a,b,c) refuseAlloc(NativeAdrenoAllocWhy##why,NativeAdrenoMethod##method,status,a,b,c)
-extern "C" volatile uint32_t native_adreno_import_stage;   /* NativeAdrenoMemory.cpp: where the last import stopped */
 /* UniXNU-piano (2026-11-21): a Submit's own refusal records why (NativeAdrenoSubmitWhy, lastSubmitRefusal); an entry's with its figures. */
 #define SUBMIT_REFUSE(why,status,a) refuseSubmit(NativeAdrenoSubmitWhy##why,status,UINT32_MAX,nullptr,0,0,a)
 #define SUBMIT_REFUSE_ENTRY(why,status,i,wire,mapped,mapped_bytes,a) \
@@ -49,17 +48,26 @@ namespace {
 unsigned gImportNext;
 void noteImportState(uint64_t handle,uint64_t state)
 {
-    for(unsigned i=0;i<8;++i)if(native_adreno_import_live[3+i*4+2]==handle) {native_adreno_import_live[3+i*4+3]=state;return;}
+    for(unsigned i=0;i<8;++i) {
+        if(__atomic_load_n(&native_adreno_import_live[3+i*4+2],__ATOMIC_RELAXED)==handle) {
+            __atomic_store_n(&native_adreno_import_live[3+i*4+3],state,__ATOMIC_RELAXED);
+            return;
+        }
+    }
 }
 void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t address)
 {
     if(!status)return;
-    native_adreno_import_diag[1]=native_adreno_import_diag[1]+1;
-    native_adreno_import_diag[2]=(uint32_t)status;native_adreno_import_diag[3]=stage;native_adreno_import_diag[4]=bytes;
-    native_adreno_import_diag[5]=address;
-    if(native_adreno_import_diag[1]==1) {
-        native_adreno_import_diag[6]=(uint32_t)status;native_adreno_import_diag[7]=stage;native_adreno_import_diag[8]=bytes;
-        native_adreno_import_diag[9]=address;
+    const uint64_t count=__atomic_add_fetch(&native_adreno_import_diag[1],1ull,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_import_diag[2],(uint64_t)(uint32_t)status,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_import_diag[3],(uint64_t)stage,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_import_diag[4],bytes,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_import_diag[5],address,__ATOMIC_RELAXED);
+    if(count==1) {
+        __atomic_store_n(&native_adreno_import_diag[6],(uint64_t)(uint32_t)status,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_diag[7],(uint64_t)stage,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_diag[8],bytes,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_diag[9],address,__ATOMIC_RELAXED);
     }
 }
 }
@@ -551,7 +559,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
 #endif
     if(!open_)return ALLOC_REFUSE(NotOpen,BoImport,kIOReturnNotReady,0,0,0);
     if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
-    native_adreno_import_diag[0]=native_adreno_import_diag[0]+1;
+    __atomic_fetch_add(&native_adreno_import_diag[0],1ull,__ATOMIC_RELAXED);
     const uint64_t limit=maxObjectBytes();
     if(!task || !request->address || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
         noteImport(kIOReturnBadArgument,1,request->bytes,request->address);
@@ -573,17 +581,14 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
 #ifdef ADRENO830_MACOS
     NativeAdrenoMemoryFailure failure{};uint32_t import_stage=0;
 #endif
-    {
-        NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
-        status=scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
-            entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
+    /* Imports touch no shared BO pool or tier state: wire and release them outside the global Memory lock. */
+    status=scanout?entry->memory.importDevice(scanout_.memory,offset,(size_t)request->bytes):
+        entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
 #ifdef ADRENO830_MACOS
-        /* The stage is shared by all connections: copy it before dropping the Memory lock, and before cleanup. */
-        if(status) {failure=entry->memory.lastFailure();import_stage=scanout?5u:native_adreno_import_stage;}
+    if(status) {failure=entry->memory.lastFailure();import_stage=scanout?5u:entry->memory.lastImportStage();}
 #endif
-        if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
-        if(status)releaseEntry(*entry);
-    }
+    if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
+    if(status)releaseEntry(*entry);
     if(status) {
         noteImport(status,scanout?5:4,request->bytes,request->address);
 #ifdef ADRENO830_MACOS
@@ -596,11 +601,13 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     publish(*entry);
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->imported=true;entry->scanout=scanout;
     reply->handle=entry->handle;
-    native_adreno_import_live[0]=native_adreno_import_live[0]+1;
+    __atomic_fetch_add(&native_adreno_import_live[0],1ull,__ATOMIC_RELAXED);
     {
-        const unsigned slot=3+(gImportNext++%8)*4;
-        native_adreno_import_live[slot]=request->address;native_adreno_import_live[slot+1]=(uint64_t)proc_selfpid()<<40|request->bytes;
-        native_adreno_import_live[slot+2]=entry->handle;native_adreno_import_live[slot+3]=scanout?4:1;
+        const unsigned slot=3+(__atomic_fetch_add(&gImportNext,1u,__ATOMIC_RELAXED)%8)*4;
+        __atomic_store_n(&native_adreno_import_live[slot],request->address,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_live[slot+1],(uint64_t)proc_selfpid()<<40|request->bytes,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_live[slot+2],entry->handle,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_import_live[slot+3],scanout?4ull:1ull,__ATOMIC_RELAXED);
     }
     return kIOReturnSuccess;
 }
@@ -668,7 +675,9 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
 static void noteFreeRefused(bool imported,uint64_t handle,IOReturn status)
 {
     if(!imported)return;
-    native_adreno_import_live[1]=native_adreno_import_live[1]+1;native_adreno_import_live[2]=(uint32_t)status;noteImportState(handle,3);
+    __atomic_fetch_add(&native_adreno_import_live[1],1ull,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_import_live[2],(uint64_t)(uint32_t)status,__ATOMIC_RELAXED);
+    noteImportState(handle,3);
 }
 IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
 {
@@ -691,13 +700,12 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     IOReturn release;
     account(*entry,false);   /* while the backing object still describes itself */
     {
-        /* A pooled BO goes back to the pool and an import is unwired under the Memory lock; an own BO from outside the pool takes its
-         * pages' default attribute back without it (allocBoInner). */
-        NativeAdrenoSubmitGuard memory(entry->memory.sharedBacking() || entry->imported?submit_:nullptr,NativeAdrenoSubmitLockMemory);
+        /* Only shared pool/tier backings take the Memory lock; imported BOs unwire their own descriptor outside it. */
+        NativeAdrenoSubmitGuard memory(entry->memory.sharedBacking()?submit_:nullptr,NativeAdrenoSubmitLockMemory);
         release=entry->memory.release();
     }
     if(release) {account(*entry,true);noteFreeRefused(entry->imported,entry->handle,release);return release;}
-    if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
+    if(entry->imported) {__atomic_fetch_sub(&native_adreno_import_live[0],1ull,__ATOMIC_RELAXED);noteImportState(entry->handle,2);}
     clear(*entry);
     noteLive(queue_base_,window_bytes_,liveObjects());
     return kIOReturnSuccess;

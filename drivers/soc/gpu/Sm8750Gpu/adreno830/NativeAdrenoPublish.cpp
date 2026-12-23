@@ -6,7 +6,7 @@
  * range and reserved job slot on the one ring, own window of the one GPU address space (slot 0, the render server's, the large
  * one), own fault and suspend counters. Closing a connection waits for its own jobs only, then unmaps and frees what it created.
  * Locks (M10, ARCHITECTURE 5.4): every connection has its own lock around its core; the submit object's Ring lock and the BO
- * pool's Memory lock (pooled BOs and imports; a BO outside the pool takes none) are the shell's IOLocks; the VM serialises itself;
+ * pool's Memory lock (shared pool and tier BOs; other BOs and imports take none) are the shell's IOLocks; the VM serialises itself;
  * g.lock guards the slot registry and the per-name rows. Fence waits
  * and the submit retry sleep with no lock held (ARCHITECTURE 4.13.3). This is not the Metal or Turnip ABI: it carries
  * NativeAdrenoABI.h unchanged. BO CPU mappings are physical-range views (non-cacheable unless the DeviceInfo is CachedCoherent)
