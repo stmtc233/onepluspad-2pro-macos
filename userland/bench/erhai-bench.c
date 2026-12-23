@@ -758,34 +758,29 @@ static int write_entire_file(const char *path, const uint8_t *buf, size_t len) {
 }
 #endif
 
-static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
+static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen, int gpu_present,
                                const uint8_t *dbuf, size_t dlen,
                                double refresh_hz) {
-    ErhaiTraceHeader gh = {0}, dh = {0};
-    ErhaiTraceEntry *ge = NULL, *de = NULL;
-    size_t gn = 0, dn = 0;
-    int gw = 0, dw = 0;
-    if (gbuf && glen) {
-        if (erhaiTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
-            fprintf(stderr, "trace: invalid GPU trace buffer\n");
-            return 1;
-        }
-    }
-    if (dbuf && dlen) {
-        if (erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
-            free(ge);
-            fprintf(stderr, "trace: invalid display trace buffer\n");
-            return 1;
-        }
-    }
-    uint32_t numer = dh.denom ? dh.numer : (gh.denom ? gh.numer : 1);
-    uint32_t denom = dh.denom ? dh.denom : (gh.denom ? gh.denom : 1);
     ErhaiTraceSummary sum;
-    int rc = erhaiTraceAnalyzeEntries(ge, gn, gw, de, dn, dw, numer, denom, refresh_hz, &sum);
-    if (rc == 0) erhaiPrintTraceSummaryJson(stdout, &sum);
-    free(ge);
-    free(de);
-    return rc ? 1 : 0;
+    int rc = erhaiTraceAnalyzeRaw(gbuf, glen, gpu_present, dbuf, dlen, refresh_hz, &sum);
+    if (rc == -1) {
+        fprintf(stderr, "trace: invalid display trace buffer\n");
+        return 1;
+    }
+    if (rc == -2) {
+        fprintf(stderr, "trace: invalid GPU trace buffer\n");
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "trace: analysis failed\n");
+        return 1;
+    }
+    if (!sum.capture_complete) {
+        fprintf(stderr, "trace: warning: capture incomplete (gpu_present=%d gpu_wrapped=%d gpu_active=%d display_wrapped=%d display_active=%d)\n",
+                sum.gpu_present, sum.gpu_wrapped, sum.gpu_active, sum.display_wrapped, sum.display_active);
+    }
+    erhaiPrintTraceSummaryJson(stdout, &sum);
+    return 0;
 }
 
 static int cmd_trace(int argc, char **argv) {
@@ -800,9 +795,10 @@ static int cmd_trace(int argc, char **argv) {
             return 2;
         }
         double hz = argc > 5 ? strtod(argv[5], NULL) : 120.0;
+        int gpu_present = strcmp(argv[3], "-") != 0;
         uint8_t *gb = NULL, *db = NULL;
         size_t gl = 0, dl = 0;
-        if (strcmp(argv[3], "-") != 0 && read_entire_file(argv[3], &gb, &gl) != 0) {
+        if (gpu_present && read_entire_file(argv[3], &gb, &gl) != 0) {
             fprintf(stderr, "trace: cannot read %s: %s\n", argv[3], strerror(errno));
             return 1;
         }
@@ -811,7 +807,7 @@ static int cmd_trace(int argc, char **argv) {
             fprintf(stderr, "trace: cannot read %s: %s\n", argv[4], strerror(errno));
             return 1;
         }
-        int rc = analyze_raw_buffers(gb, gl, db, dl, hz);
+        int rc = analyze_raw_buffers(gb, gl, gpu_present, db, dl, hz);
         free(gb);
         free(db);
         return rc;
@@ -861,8 +857,11 @@ static int cmd_trace(int argc, char **argv) {
         }
         struct timespec delay = {(time_t)secs, (long)((secs - (time_t)secs) * 1e9)};
         while (nanosleep(&delay, &delay) && errno == EINTR) {}
-        (void)sysctl_set_int("machdep.erhai_trace_gpu_on", 0);
-        (void)sysctl_set_int("machdep.erhai_trace_display_on", 0);
+        if (sysctl_set_int("machdep.erhai_trace_gpu_on", 0) != 0 ||
+            sysctl_set_int("machdep.erhai_trace_display_on", 0) != 0) {
+            fprintf(stderr, "trace capture: disabling sysctls failed (%s)\n", strerror(errno));
+            return 1;
+        }
         uint8_t *gb = NULL, *db = NULL;
         size_t gl = 0, dl = 0;
         if (sysctl_read_blob("machdep.erhai_trace_gpu", &gb, &gl) != 0 ||
@@ -875,10 +874,13 @@ static int cmd_trace(int argc, char **argv) {
             char gp[512], dp[512];
             snprintf(gp, sizeof(gp), "%s.gpu.bin", prefix);
             snprintf(dp, sizeof(dp), "%s.disp.bin", prefix);
-            (void)write_entire_file(gp, gb, gl);
-            (void)write_entire_file(dp, db, dl);
+            if (write_entire_file(gp, gb, gl) != 0 || write_entire_file(dp, db, dl) != 0) {
+                free(gb); free(db);
+                fprintf(stderr, "trace capture: writing %s / %s failed (%s)\n", gp, dp, strerror(errno));
+                return 1;
+            }
         }
-        int rc = analyze_raw_buffers(gb, gl, db, dl, 120.0);
+        int rc = analyze_raw_buffers(gb, gl, 1, db, dl, 120.0);
         free(gb);
         free(db);
         return rc;
