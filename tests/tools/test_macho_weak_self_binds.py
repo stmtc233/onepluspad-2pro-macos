@@ -12,24 +12,24 @@ REPO = Path(__file__).resolve().parents[2]
 MOD = runpy.run_path(str(REPO / 'tools/build-support/macho-weak-self-binds.py'))
 
 
-def _build_macho(bind_stream, *, with_sig=True, page_shift=12, defined_syms=None):
-    ncmds = 1 + int(with_sig) + int(defined_syms is not None)
+def _build_macho(bind_stream, *, with_sig=True, page_shift=12, undefined_syms=None):
+    ncmds = 1 + int(with_sig) + int(undefined_syms is not None)
     lc_dyld_size = 48
     lc_sig_size = 16 if with_sig else 0
-    lc_sym_size = 24 if defined_syms is not None else 0
+    lc_sym_size = 24 if undefined_syms is not None else 0
     sizeofcmds = lc_dyld_size + lc_sig_size + lc_sym_size
     bind_off = 32 + sizeofcmds
     bind_padded = bind_stream + b'\x00' * ((-len(bind_stream)) % 16)
     sym_bytes = b''
     str_bytes = b''
     sym_off = bind_off + len(bind_padded)
-    if defined_syms is not None:
+    if undefined_syms is not None:
         str_buf = bytearray(b'\x00')
         entries = bytearray()
-        for name in defined_syms:
+        for name in undefined_syms:
             strx = len(str_buf)
             str_buf.extend(name + b'\x00')
-            entries.extend(struct.pack('<IBBHQ', strx, 0x0f, 1, 0, 0x1000))
+            entries.extend(struct.pack('<IBBHQ', strx, 0x01, 0, 0x40, 0))
         sym_bytes = bytes(entries)
         str_bytes = bytes(str_buf)
         pad = b'\x00' * ((-(len(sym_bytes) + len(str_bytes))) % 16)
@@ -40,8 +40,8 @@ def _build_macho(bind_stream, *, with_sig=True, page_shift=12, defined_syms=None
     header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 2, 6, ncmds, sizeofcmds, 0, 0)
     lc_dyld = struct.pack('<II10I', 0x80000022, lc_dyld_size,
                           0, 0, bind_off, len(bind_stream), 0, 0, 0, 0, 0, 0)
-    lc_sym = (struct.pack('<IIIIII', 0x2, lc_sym_size, sym_off, len(defined_syms), str_off, len(str_bytes))
-              if defined_syms is not None else b'')
+    lc_sym = (struct.pack('<IIIIII', 0x2, lc_sym_size, sym_off, len(undefined_syms), str_off, len(str_bytes))
+              if undefined_syms is not None else b'')
     if not with_sig:
         return bytearray(header + lc_dyld + lc_sym + bind_padded + sym_bytes + str_bytes)
 
@@ -100,13 +100,14 @@ class WeakSelfBindsTest(unittest.TestCase):
             # Re-running is idempotent and recomputes zero pages.
             self.assertEqual(MOD['rewrite_weak_flat_binds'](img), (0, 0, 2, 0))
 
-    def test_preserves_external_weak_imports_and_handles_page_shift_zero(self):
-        stream = b'\x3e\x41_local_weak\x00\x90\x3e\x41_ext_weak\x00\x90'
+    def test_rewrites_weak_symbols_the_image_does_not_define(self):
+        # Mesa's entrypoint tables: the symbol table lists the weak symbol as undefined.
+        stream = b'\x3e\x41_undefined_weak\x00\x90\x3e\x40_undefined_strong\x00\x90'
         with tempfile.TemporaryDirectory() as tmp:
-            img = Path(tmp) / 'libext.dylib'
-            img.write_bytes(_build_macho(stream, with_sig=True, page_shift=0, defined_syms=[b'_local_weak']))
-            syms, ords, skipped, pages = MOD['rewrite_weak_flat_binds'](img)
-            self.assertEqual((syms, ords, skipped, pages), (1, 1, 1, 1))
+            img = Path(tmp) / 'libundef.dylib'
+            img.write_bytes(_build_macho(stream, with_sig=True, page_shift=0,
+                                         undefined_syms=[b'_undefined_weak', b'_undefined_strong']))
+            self.assertEqual(MOD['rewrite_weak_flat_binds'](img), (1, 1, 1, 1))
             updated = img.read_bytes()
             bind_off = 32 + 48 + 24 + 16
             self.assertEqual(updated[bind_off], 0x30)
