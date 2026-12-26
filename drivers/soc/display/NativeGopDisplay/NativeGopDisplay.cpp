@@ -2917,7 +2917,9 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
         status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
         if (!moveCursor || status != kIOReturnTimeout)
             break;
-        showCursor(job);
+        // Skip if preempted past the target vblank so dpuFlip doesn't block copyLoop for a whole extra period.
+        if (mach_absolute_time() < frame.deadline + flushAbs)
+            showCursor(job);
         frame.surfaces[1] = job.overlay;
     }
     if (timed)
