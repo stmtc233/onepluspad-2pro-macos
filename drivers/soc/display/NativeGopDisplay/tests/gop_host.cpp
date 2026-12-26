@@ -2242,6 +2242,12 @@ static void testVsyncPacing()
     CHECK((b & 0xffffu) == 0x02d1u && (b >> 16) == 0u);
     const uint32_t c = packSwapWaitC(12345u, 0x80000003u);
     CHECK((c & 0x00ffffffu) == 12345u && ((c >> 24) & 0x7fu) == 3u && (c & 0x80000000u) != 0);
+
+    // A dropped swap's rule, layers and surface stay apart; a surface never reads as none, even where its tag folds to 0.
+    const uint32_t drop = packSwapDrop(DropRule::Dummy, 0x1ffu, 0xabcdu);
+    CHECK((drop & 0xffu) == 4u && ((drop >> 8) & 0xffu) == 0xffu && (drop >> 16) == 0xabcdu);
+    CHECK(surfaceTag(0) == 0 && surfaceTag(uintptr_t(0x100010) << 4) != 0);
+    CHECK(surfaceTag(0xfffffe1000123400) != surfaceTag(0xfffffe1000124400));
 }
 
 static void testPeriodTracker()

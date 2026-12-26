@@ -254,6 +254,23 @@ constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
     return (lastCompleted & 0x00ffffffu) | ((options & 0x7fu) << 24) | (options & 0x80000000u);
 }
 
+// Which rule took a swap from the family's queue before it was programmed.
+enum class DropRule : uint32_t { Obsolete = 1, NoOp, Aborted, Dummy, Reasons, Abort };
+
+// Tells the few surfaces WindowServer rotates apart in a trace; 0 stays "no surface".
+constexpr uint32_t surfaceTag(uintptr_t surface)
+{
+    if (!surface)
+        return 0;
+    const uint32_t tag = static_cast<uint32_t>(surface >> 4 ^ surface >> 20) & 0xffffu;
+    return tag ? tag : 1u;
+}
+
+constexpr uint32_t packSwapDrop(DropRule rule, uint32_t layers, uint32_t tag)
+{
+    return static_cast<uint32_t>(rule) | (layers & 0xffu) << 8 | tag << 16;
+}
+
 // The timing elements list the preferred mode first; the one that scores highest is what WindowServer starts a display in, before it
 // applies a stored choice or, without one, its own default: the highest rate (userland/panel-rate).
 constexpr uint32_t timingScore(uint32_t count, uint32_t place) { return 1000 + count - place; }

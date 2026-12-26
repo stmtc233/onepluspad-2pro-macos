@@ -408,6 +408,14 @@ private:
 
     bool readFramebuffer();
     bool clean_queue_gated();
+    struct QueuedSwap {
+        uint32_t id, reasons, layers, tag;
+        uint64_t requested;
+        bool dropped;
+    };
+    static uint32_t swapSurfaceTag(IOMFBSwapIORequest *swap);
+    void traceDrop(const QueuedSwap &swap, goprefresh::DropRule rule);
+    void traceDropped_gated(QueuedSwap *queued, unsigned count, goprefresh::DropRule rule);
     void program_hardware_gated();
     bool completeInFlight();
     struct FrameStats;
@@ -1400,27 +1408,66 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
     display->swap_begin_gated();
 }
 
+uint32_t NativeGopDisplay::swapSurfaceTag(IOMFBSwapIORequest *swap)
+{
+    return (at<uint8_t>(swap, kSwapLayers) & 1) ? goprefresh::surfaceTag(at<uintptr_t>(swap, kSwapMainSurface)) : 0;
+}
+
+void NativeGopDisplay::traceDrop(const QueuedSwap &swap, goprefresh::DropRule rule)
+{
+    const uint64_t now = get_current_absolute_time();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(swap.requested > now ? swap.requested - now : now - swap.requested, &ns);
+    const int32_t us = static_cast<int32_t>(ns / 1000 > INT32_MAX ? INT32_MAX : ns / 1000);
+    erhaiTrace(fTrace, kErhaiTraceSwapDrop, swap.id, goprefresh::packSwapDrop(rule, swap.layers, swap.tag), swap.reasons);
+    erhaiTrace(fTrace, kErhaiTraceSwapDropDue, swap.id, swap.requested ? static_cast<uint32_t>(swap.requested > now ? us : -us) : 0u,
+               swap.requested ? 1u : 0u);
+}
+
+// The swaps the rule that just ran took from the queue; their requests may be freed by now.
+void NativeGopDisplay::traceDropped_gated(QueuedSwap *queued, unsigned count, goprefresh::DropRule rule)
+{
+    if (!erhaiTraceOn(fTrace))
+        return;
+    for (unsigned i = 0; i < count; i++) {
+        bool kept = queued[i].dropped;
+        for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && !kept; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
+            kept = at<uint32_t>(it, kSwapID) == queued[i].id;
+        if (!kept) {
+            queued[i].dropped = true;
+            traceDrop(queued[i], rule);
+        }
+    }
+}
+
 // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
 bool NativeGopDisplay::clean_queue_gated()
 {
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
-    uint32_t queued[32];
+    QueuedSwap queued[32];
     unsigned count = 0;
-    for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && count < 32; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-        queued[count++] = at<uint32_t>(it, kSwapID);
+    for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && count < 32; it = at<IOMFBSwapIORequest *>(it, kSwapNext)) {
+        QueuedSwap &swap = queued[count++];
+        swap = {at<uint32_t>(it, kSwapID), at<uint32_t>(it, kSwapDropReasons), at<uint8_t>(it, kSwapLayers), swapSurfaceTag(it), 0, false};
+        memcpy(&swap.requested, reinterpret_cast<const uint8_t *>(it) + kSwapInfoA, sizeof(swap.requested));
+    }
     const bool obsolete = dropObsoleteSwaps_gated();
+    traceDropped_gated(queued, count, goprefresh::DropRule::Obsolete);
     if (!obsolete) {
         dropNoOpSwaps_gated();
+        traceDropped_gated(queued, count, goprefresh::DropRule::NoOp);
         dropAbortedSwaps_gated(false);
+        traceDropped_gated(queued, count, goprefresh::DropRule::Aborted);
         dropDummySwaps_gated();
+        traceDropped_gated(queued, count, goprefresh::DropRule::Dummy);
     }
     for (unsigned i = 0; i < count; i++) {   // what the family dropped from its queue finished
         bool kept = false;
         for (IOMFBSwapIORequest *it = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst); it && !kept; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
-            kept = at<uint32_t>(it, kSwapID) == queued[i];
+            kept = at<uint32_t>(it, kSwapID) == queued[i].id;
         if (!kept)
-            finishSwap(queued[i]);
+            finishSwap(queued[i].id);
     }
     return !obsolete && at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
 }
@@ -1456,6 +1503,9 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         if ((at<uint32_t>(swap, kSwapDropReasons) & ~8u) == 0) {
             program_hardware_gated();
         } else {
+            ERHAI_TRACE(fTrace, kErhaiTraceSwapDrop, at<uint32_t>(swap, kSwapID),
+                        goprefresh::packSwapDrop(goprefresh::DropRule::Reasons, at<uint8_t>(swap, kSwapLayers), swapSurfaceTag(swap)),
+                        at<uint32_t>(swap, kSwapDropReasons));
             dropSwap_gated(swap, false);
             fDropped++;
         }
@@ -1897,6 +1947,10 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
                                             IOMFBSwapCompletionState state)
 {
     const uint32_t abortedID = swap ? at<uint32_t>(swap, kSwapID) : 0;
+    if (swap)
+        ERHAI_TRACE(fTrace, kErhaiTraceSwapDrop, abortedID,
+                    goprefresh::packSwapDrop(goprefresh::DropRule::Abort, at<uint8_t>(swap, kSwapLayers), swapSurfaceTag(swap)),
+                    static_cast<uint32_t>(state));
     const IOReturn ret = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
     finishSwap(abortedID);
     reconcileIdle_gated();
@@ -2342,6 +2396,7 @@ void NativeGopDisplay::program_hardware_gated()
     if (fRefreshPolicy == gopcompose::kRefreshOff)
         fPipe.refreshLeft = 0;
     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, 0, uint32_t(job.content));
+    ERHAI_TRACE(fTrace, kErhaiTraceSwapSurface, swapID, swapSurfaceTag(swap), uint32_t(job.content));
     for (const void *surface : change.taken)   // the layers' own references
         if (surface)
             reinterpret_cast<const OSObject *>(surface)->retain();

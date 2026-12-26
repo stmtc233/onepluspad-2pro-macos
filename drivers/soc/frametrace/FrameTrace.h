@@ -37,6 +37,10 @@ enum {
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kErhaiTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 erhai_vsync_lock, bit1 hw active
   kErhaiTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | bit1 bootBack | bit2 preserved | (total << 8)
+  kErhaiTraceSwapDrop = 26,     // a: swap id, b: GopRefresh.h DropRule | layers << 8 | layer 0's surface tag << 16, c: drop reasons before the
+                                // rule ran; for DropRule::Abort the completion state instead
+  kErhaiTraceSwapDropDue = 27,  // a: swap id, b: requested presentation time minus now in us (signed), c: bit0 the swap asked for a time
+  kErhaiTraceSwapSurface = 28,  // a: programmed swap id, b: layer 0's surface tag (0: none), c: content generation (low 32 bits)
 };
 
 typedef struct ErhaiTraceEntry {
