@@ -2409,8 +2409,53 @@ static void testExternal()
   CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
 }
 
+// WindowServer after a mode change, as traced: surface A is on the panel, B is submitted and latches 25 ms later. A has no swap ID any
+// more, so the next frame is drawn into it meanwhile. If the family drops that swap as "nothing changed" it counts as completed, and B,
+// the frame before it, as off the panel: the frame after it is drawn into B. Counts the frames drawn into a surface being scanned out.
+static unsigned drawnWhileShown(bool hold, bool ruleKnows)
+{
+  constexpr int A = 1, B = 2, C = 3;
+  constexpr unsigned kLatchB = 25;
+  HeldFrame held;
+  if (hold) held.hold();
+  const auto onPanel = [&](unsigned ms) { return ms >= kLatchB ? B : held.shown ? 0 : A; };
+  const auto drawn = [&](int surface, unsigned from, unsigned to) {
+    for (unsigned ms = from; ms < to; ++ms)
+      if (onPanel(ms) == surface) return 1u;
+    return 0u;
+  };
+  unsigned torn = drawn(A, 10, 15);
+  const int record = A;   // of what is displayed, until B's swap completes
+  const bool changes = ruleKnows ? held.changes(A != record) : A != record;
+  torn += drawn(changes ? C : B, 21, 27);
+  return torn;
+}
+
+static void testModeChange()
+{
+  CHECK(drawnWhileShown(false, true) == 2);    // as it was
+  CHECK(drawnWhileShown(true, false) == 1);    // the copy alone: the dropped swap still hands B back
+  CHECK(drawnWhileShown(true, true) == 0);
+
+  HeldFrame held;
+  CHECK(!held.changes(false) && held.changes(true));
+  held.hold();
+  CHECK(held.shown && held.changes(false));
+  held.flipped();                              // the next frame is on the panel, its swap not completed yet
+  CHECK(!held.shown && held.changes(false));
+  held.completed(2);                           // the cursor's swap
+  CHECK(held.changes(false));
+  held.completed(1);
+  CHECK(!held.changes(false));
+
+  // The panel's frame: 2136 rows end inside a tile row, which the DPU fetches whole.
+  CHECK(scanoutBytes(12800, 2136, 0) == 2136ull * 12800);
+  CHECK(scanoutBytes(12800, 2136, 139264) == 139264 + 2144ull * 12800);
+}
+
 int main()
 {
+    testModeChange();
     testPresentationContent();
     testRefreshContract();
     testModes();

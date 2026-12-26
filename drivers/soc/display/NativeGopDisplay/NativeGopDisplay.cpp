@@ -365,6 +365,7 @@ public:
     IOReturn notify_swap_done_gated(unsigned int, ::SwapInfoBlob *, unsigned int *, unsigned int) override;
     IOReturn notify_crc_ready_gated(unsigned int) override;
     IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, IOMFBSwapCompletionState) override;
+    bool swapWillChangeDisplayedData(IOMFBSwapIORequest *) const override;
     bool are_timings_enabled() const override;
     IOReturn do_power_state_change_gated() override;
     IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
@@ -469,6 +470,9 @@ private:
     struct sysctl_oid fShotOid;
     void registerShot();
     void holdFrame(bool hold);
+    void keepFrameShown();
+    void showHeldFrame();
+    bool copyScanout(const Sm8750DpuFlipRequest &);
     static int shotSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     static int shotRead(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t);
     gopcompose::Tables *fTables;   // the 'RGhA' and 'b3a8' conversions, made with the row buffers
@@ -648,11 +652,14 @@ private:
     uint64_t fFlips, fFlipCopies;
     IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
     gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
+    gopcompose::HeldFrame fHeld;
+    IOBufferMemoryDescriptor *fHeldMemory = nullptr;   // copy thread: its pixels, laid out as the surface's
+    bool fHoldWanted = false;                          // under fCopyLock: keepFrameShown waits for the copy thread
     void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
                  IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
-                 const Rect *cursorOnPanel = nullptr);
+                 const Rect *cursorOnPanel = nullptr, bool held = false);
     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
@@ -2452,6 +2459,7 @@ void NativeGopDisplay::program_hardware_gated()
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
         return;
     }
+    fHeld.completed(at<uint8_t>(swap, kSwapLayers));
     swap_complete_gated();
 }
 
@@ -2463,6 +2471,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
         reinterpret_cast<OSObject *>(fFlippedSurface)->release();
     fFlippedSurface = surface;
     fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
+    fHeld.flipped();
 }
 
 // Sm8750Dpu's "Sm8750DpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
@@ -2470,7 +2479,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
                                const gopcompose::BaseGeometry *geometry, bool keepBase,
                                IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                               const Rect *cursorOnPanel)
+                               const Rect *cursorOnPanel, bool held)
 {
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
@@ -2519,8 +2528,16 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
         request->format = own ? gopcompose::kFormatBGRA : format;
         request->planes = planes;
         request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
+        if (held) {   // the driver's copy of it, under the cursor as it is
+            if (!copyScanout(*request))
+                return false;
+            request->surface = request->memory = fHeldMemory;
+            request->offset = 0;
+        }
     }
-    if (!keepBase && !surface) {
+    if (held) {
+        request->cursor.op = kSm8750DpuCursorKeep;
+    } else if (!keepBase && !surface) {
         request->cursor.op = kSm8750DpuCursorHide;
     } else if (fHwCursor && cursorSurface && cursorOverlay && cursorOverlay->visible && cursorOnPanel && !cursorOnPanel->empty()) {
         request->cursor.op = kSm8750DpuCursorShow;
@@ -2589,6 +2606,7 @@ bool NativeGopDisplay::completeInFlight()
             fDeferMaxNs = waited;
         fPendingRelbufAbs = __atomic_load_n(&fLastLatchAbs, __ATOMIC_ACQUIRE);
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
+        fHeld.completed(at<uint8_t>(e.swap, kSwapLayers));
         swap_complete_gated();
         fPendingRelbufAbs = 0;
         IOLockLock(fCopyLock);
@@ -2998,6 +3016,16 @@ void NativeGopDisplay::copyLoop()
         }
         Job job;
         if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
+            if (fHoldWanted) {
+                if (fPanelPower.canPresent()) {
+                    IOLockUnlock(fCopyLock);
+                    showHeldFrame();
+                    IOLockLock(fCopyLock);
+                }
+                fHoldWanted = false;
+                IOLockWakeup(fCopyLock, &fHoldWanted, false);
+                continue;
+            }
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
             continue;
         }
@@ -3044,6 +3072,8 @@ void NativeGopDisplay::copyLoop()
         setPanelPower(true, 0, 0);
     IOLockLock(fCopyLock);
     fCopyThreadDone = true;
+    fHoldWanted = false;
+    IOLockWakeup(fCopyLock, &fHoldWanted, false);
     IOLockWakeup(fCopyLock, &fCopyThreadDone, false);
     IOLockUnlock(fCopyLock);
 }
@@ -3139,6 +3169,8 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
                                uint32_t width, uint32_t height, uint64_t flagsBytes)
 {
     auto *read = static_cast<GopShotRead *>(context);
+    if (surface && !surface->metaCast("IOSurface"))   // showHeldFrame's copy, until the first frame after a mode change
+        return EAGAIN;
     const SurfaceInUse inUse(reinterpret_cast<IOSurface *>(const_cast<OSObject *>(surface)));
     uint32_t format = GOP_SHOT_BGRA8;
     if (surface) {
@@ -3161,7 +3193,7 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
         height = GOP_SHOT_HEIGHT;
     }
     const uint64_t address = map ? map->getVirtualAddress() : 0;
-    const uint64_t raw = flagsBytes ? flagsBytes + (uint64_t(height) + 15) / 16 * 16 * stride : 0;
+    const uint64_t raw = flagsBytes ? gopcompose::scanoutBytes(stride, height, flagsBytes) : 0;
     const int bounds = raw ? (address && offset <= map->getLength() && raw <= map->getLength() - offset ? 0 : EINVAL)
                            : gop_shot_bounds_sized(address != 0, map ? map->getLength() : 0, offset, stride, width, height);
     if (bounds)
@@ -3206,6 +3238,66 @@ void NativeGopDisplay::holdFrame(bool hold)
     IOLockUnlock(fCopyLock);
     if (!hold)
         fJobDone->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// The bytes a flip of request would scan out, into fHeldMemory (the copy thread, with fHeldMemory not on the panel).
+bool NativeGopDisplay::copyScanout(const Sm8750DpuFlipRequest &request)
+{
+    const uint64_t bytes = gopcompose::scanoutBytes(request.rowBytes, request.height, request.flagsBytes);
+    const uint64_t capacity = (bytes + 16383) & ~16383ull;
+    if (!fHeldMemory || fHeldMemory->getLength() != capacity) {   // Sm8750Dpu keeps the one before while it has a window
+        OSSafeReleaseNULL(fHeldMemory);
+        fHeldMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, capacity, 16384);
+    }
+    auto *memory = static_cast<IOMemoryDescriptor *>(request.memory);
+    IOMemoryMap *map = fHeldMemory && memory ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
+    const bool fits = map && request.offset <= map->getLength() && bytes <= map->getLength() - request.offset;
+    if (fits) {
+        const auto *source = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + request.offset;
+        if ((map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache)
+            invalidateForRead(source, bytes);
+        memcpy(fHeldMemory->getBytesNoCopy(), source, bytes);
+    }
+    OSSafeReleaseNULL(map);
+    return fits;
+}
+
+// The copy thread: the frame on the panel again from the driver's own memory (GopCompose.h, HeldFrame).
+void NativeGopDisplay::showHeldFrame()
+{
+    if (!fFlippedSurface || fHeld.shown)
+        return;
+    const uint64_t start = mach_absolute_time();
+    const bool scaled = !gopscale::identity(fFlippedGeometry, uint32_t(ioSurfaceWidth(fFlippedSurface)), uint32_t(ioSurfaceHeight(fFlippedSurface)),
+                                            uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    Sm8750DpuFlipRequest request{};
+    const bool shown = dpuFlip(fFlippedSurface, &request, false, scaled ? &fFlippedGeometry : nullptr, false, nullptr, nullptr, nullptr, true);
+    if (shown)
+        fHeld.hold();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+    erhaiTrace(fTrace, kErhaiTraceFrameHeld, shown, uint32_t(ns / 1000), fHeldMemory ? uint32_t(fHeldMemory->getLength()) : 0);
+}
+
+// Before a mode change, on the caller's thread and outside the gate: returns once WindowServer's surfaces are off the panel.
+void NativeGopDisplay::keepFrameShown()
+{
+    if (!fFlipMode)
+        return;
+    IOLockLock(fCopyLock);
+    if (!fCopyThreadDone) {
+        fHoldWanted = true;
+        IOLockWakeup(fCopyLock, &fSlot, true);
+        while (fHoldWanted)
+            IOLockSleep(fCopyLock, &fHoldWanted, THREAD_UNINT);
+    }
+    IOLockUnlock(fCopyLock);
+}
+
+// The family drops a swap whose surface it already takes as displayed, whatever was drawn into it since.
+bool NativeGopDisplay::swapWillChangeDisplayedData(IOMFBSwapIORequest *swap) const
+{
+    return fHeld.changes(IOMobileFramebufferLegacy::swapWillChangeDisplayedData(swap));
 }
 
 int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sysctl_req *req)
@@ -3297,6 +3389,7 @@ void NativeGopDisplay::stopCopies()
     if (left)
         releaseJob(job);
     setFlippedSurface(nullptr, {});
+    OSSafeReleaseNULL(fHeldMemory);
     IOLockFree(fCopyLock);
     fCopyLock = nullptr;
 }
@@ -4102,6 +4195,7 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
             return kIOReturnBadArgument;
         // Outside the work loop's gate: it takes a few frames, and swaps go on meanwhile.
         IOService *dpu = dpuService(true);
+        keepFrameShown();
         const IOReturn result = dpu ? dpu->callPlatformFunction(kSm8750DpuModeFunction, false, reinterpret_cast<void *>(mode), nullptr,
                                                                 nullptr, nullptr)
                                     : kIOReturnNotReady;

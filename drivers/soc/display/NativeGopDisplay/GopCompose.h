@@ -564,6 +564,31 @@ struct InFlight {
     return true;
   }
 };
+// The bytes the DPU fetches of a surface, from its flags (compressed) or its first row on: whole tiles, 16 rows at a time (SurfacePixels.h).
+constexpr uint64_t scanoutBytes(uint64_t rowBytes, uint64_t height, uint64_t flagsBytes)
+{
+  return flagsBytes ? flagsBytes + (height + 15) / 16 * 16 * rowBytes : height * rowBytes;
+}
+
+// A mode change with a frame on the panel. WindowServer forgets which of its surfaces are shown before it asks for one, and draws the
+// second frame after it into the one still scanned out. So the panel shows the driver's copy from before the change until the next flip.
+// The family's record of what is displayed names the surface until a swap completes, and it drops a swap that names the same one.
+struct HeldFrame {
+  bool shown = false;            // the copy thread's: the DPU scans the copy, no surface of WindowServer's
+  volatile bool stale = false;   // the family's record names a surface that is not on the panel
+
+  void hold()
+  {
+    shown = true;
+    __atomic_store_n(&stale, true, __ATOMIC_RELEASE);
+  }
+  void flipped() { shown = false; }
+  void completed(uint32_t layers)   // a swap, under the family's gate; the cursor's alone leaves layer 0's record as it is
+  {
+    if (layers & 1u) __atomic_store_n(&stale, false, __ATOMIC_RELEASE);
+  }
+  bool changes(bool recordDiffers) const { return recordDiffers || __atomic_load_n(&stale, __ATOMIC_ACQUIRE); }
+};
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
 inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 {

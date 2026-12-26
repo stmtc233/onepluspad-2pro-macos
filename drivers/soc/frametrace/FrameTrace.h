@@ -40,6 +40,7 @@ enum {
   kErhaiTraceSwapDrop = 26,     // a: swap id, b: GopRefresh.h DropRule | layers << 8 | layer 0's surface tag << 16, c: drop reasons before the
                                 // rule ran; for DropRule::Abort the completion state instead
   kErhaiTraceSwapDropDue = 27,  // a: swap id, b: requested presentation time minus now in us (signed), c: bit0 the swap asked for a time
+  kErhaiTraceFrameHeld = 29,    // a: 1 the driver's copy of the frame is on the panel before a mode change, b: us it took, c: bytes copied
   kErhaiTraceSwapSurface = 28,  // a: programmed swap id, b: layer 0's surface tag (0: none), c: content generation (low 32 bits)
 };
 
