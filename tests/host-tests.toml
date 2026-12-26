@@ -314,6 +314,8 @@ paths = ["drivers/soc/wifi/Sm8750AirLink/", "drivers/soc/wifi/Sm8750AirLink.json
 run = '''
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/wifi/Sm8750AirLink -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750AirLink/tests/airlink_state_host.cpp -o "$OUT/t"
 "$OUT/t"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/wifi/Sm8750AirLink/tests/mock -Idrivers/soc/wifi/Sm8750AirLink -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInfra.cpp drivers/soc/wifi/Sm8750AirLink/tests/airlink_infra_host.cpp -o "$OUT/i"
+"$OUT/i"
 '''
 
 [[test]]
