@@ -35,7 +35,7 @@ void GpuDevice::close(GpuConnection *c)
     {
         GpuHeld held(lock_);
         __atomic_store_n(&c->closed,true,__ATOMIC_RELEASE);
-        marked=skipLocked(c);
+        marked=skipLocked(c,nullptr);
         for(size_t i=0;i<c->capacity;++i)if(c->handles[i].kind)dropHandleLocked(c,c->handles[i]);
         c->slots.wake();
     }
@@ -269,7 +269,7 @@ void GpuDevice::deleteJob(GpuJob *job) {IOFree(job,GpuJob::bytes(job->ibs,job->s
 IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuSubmit &request,const uint8_t *at)
 {
     if(lost_)return kIOReturnNotResponding;
-    if(c->hangs>=GpuConnection::MaxHangs && !c->render_server)return kIOReturnNotPermitted;
+    if(c->revoked())return kIOReturnNotPermitted;
     if(c->unfinished==GpuConnection::MaxJobs)return kIOReturnNoResources;
     const GpuHandleEntry *queue=entryLocked(c,request.queue,1u<<GpuHandleEntry::Queue);
     if(c->closed || !queue)return kIOReturnBadArgument;
@@ -341,12 +341,13 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
     }
     return marked;
 }
-/* What the connection submitted and the ring does not have runs nothing, waits for nothing and still signals. */
-GpuJob *GpuDevice::skipLocked(GpuConnection *c)
+/* The whole connection on close or revocation: nothing it still waits for need ever come. */
+GpuJob *GpuDevice::skipLocked(GpuConnection *c,const GpuTimeline *queue)
 {
-    scheduler_.eachPending([c](GpuJob *job) {if(job->owner==c)job->skipped=true;});
+    const auto matches=[=](GpuJob *job) {return job->owner==c && (!queue || job->queue==queue);};
+    scheduler_.eachPending([&](GpuJob *job) {if(matches(job))job->skipped=true;});
     GpuJobList released;
-    for(GpuJob *job=c->first;job;job=job->later)if(job->held_by) {
+    for(GpuJob *job=c->first;job;job=job->later)if(job->held_by && matches(job)) {
         job->skipped=true;
         released.add(job->held_by->held);
     }
@@ -478,16 +479,20 @@ uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
     GpuJob *marked;
     {
         GpuHeld held(lock_);
-        const GpuJob *culprit=scheduler_.rewind(blame,replayed);
+        GpuScheduler::Replay replay;
+        const GpuJob *culprit=scheduler_.rewind(blame,replay);
+        *replayed=replay.others;
         if(!culprit)return 0;
-        /* Its other jobs may be as bad, and everybody would wait for each of them. */
         GpuConnection *c=culprit->owner;
-        marked=skipLocked(c);
         const uint64_t now=a830Now();
         if(a830AbsToNs(now-c->hung_at)>GpuConnection::HangMemory)c->hangs=0;
         c->hung_at=now;++c->hangs;
+        /* A command buffer can span several jobs on its queue. Other queues can belong to independent clients of the same process. */
+        const bool all=c->closed || c->revoked();
+        marked=skipLocked(c,all?nullptr:culprit->queue);
+        if(!all)*replayed+=replay.siblings;
         char line[96];
-        snprintf(line,sizeof line,"recovery: skipped the jobs of %s[%d], %u of others run again",c->name,c->pid,*replayed);
+        snprintf(line,sizeof line,"recovery: skipped %s of %s[%d], %u jobs run again",all?"all queues":"one queue",c->name,c->pid,*replayed);
         config_.services.log(line);
     }
     mark(marked);

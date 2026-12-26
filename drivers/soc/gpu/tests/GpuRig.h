@@ -294,7 +294,7 @@ public:
         rings.restart();
         CHECK(!rings[A830Rings::High].begin() && !step());
     }
-    void recover(bool blame)
+    uint32_t recover(bool blame)
     {
         uint32_t replayed=0;
         device.halt(true);
@@ -305,6 +305,7 @@ public:
         device.halt(false);
         device.retired();
         settle();
+        return replayed;
     }
     uint32_t onRing(unsigned ring) {return rings[ring].lastSubmitted()-rings[ring].completed();}
     uint32_t onRing() {return onRing(A830Rings::High)+onRing(A830Rings::Low);}

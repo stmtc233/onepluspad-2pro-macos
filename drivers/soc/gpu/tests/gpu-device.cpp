@@ -717,6 +717,96 @@ static void dying()
     CHECK((rig.ran==Tags{1,3}) && b.slot(theirs.value_slot)==8 && rig.faults.empty());
 }
 
+/* A writer hangs. Its reader is on the same connection, but in a different queue. */
+static void recoveryOfQueues()
+{
+    Rig rig;
+    Client a(rig);
+    Rig::surface(1,Page,{&a.task});
+    const auto image=a.import(1);
+    const auto writer=a.queue(),reader=a.queue();
+    const auto gate=a.event(),done=a.event();
+    a.submit(writer.handle,{{a.ib(1)},{{image.handle,GpuSurfaceWrite,0}}});
+    a.submit(reader.handle,{{a.ib(2)},{{image.handle,GpuSurfaceRead,0}}});
+    a.submit(reader.handle,{{a.ib(3)}});
+    a.submit(reader.handle,{{a.ib(4)}});
+    /* Both queues wait on the same gate. Only the writer's tail should skip the wait and signal. */
+    a.submit(writer.handle,{{a.ib(5)},{},{{gate.handle,1}},{{done.handle,1}}});
+    a.submit(reader.handle,{{a.ib(6)},{},{{gate.handle,1}}});
+    rig.hang_at=1;
+    rig.run();
+    CHECK(rig.ran.empty() && rig.onRing()==3);
+    CHECK(rig.recover(true)==2);
+    rig.run();
+    CHECK((rig.ran==Tags{2,3,4}));
+    CHECK(a.slot(writer.fault_slot)==2 && a.slot(writer.value_slot)==2 && a.slot(done.value_slot)==1);
+    CHECK(!a.slot(reader.fault_slot) && a.slot(reader.value_slot)==3);
+    CHECK(!rig.device.signal(a.c,{gate.handle,1}));
+    rig.run();
+    CHECK((rig.ran==Tags{2,3,4,6}) && a.slot(reader.value_slot)==4 && !a.slot(reader.fault_slot));
+}
+
+/* The reader sees only the skipped writer. The earlier write must still precede the read. */
+static void skippedWriter()
+{
+    Rig rig;
+    Client a(rig);
+    Rig::surface(1,Page,{&a.task});
+    const auto s=a.import(1);
+    const auto bad=a.queue(),writer=a.queue(),reader=a.queue();
+    a.submit(bad.handle,{{a.ib(1)}});
+    a.submit(writer.handle,{{a.ib(2)}});
+    a.submit(writer.handle,{{a.ib(3)}});
+    a.submit(writer.handle,{{a.ib(4)},{{s.handle,GpuSurfaceWrite,0}}});
+    a.submit(bad.handle,{{a.ib(5)},{{s.handle,GpuSurfaceWrite,0}}});
+    a.submit(reader.handle,{{a.ib(6)},{{s.handle,GpuSurfaceRead,0}}});
+    rig.hang_at=1;
+    rig.run();
+    CHECK(rig.onRing()==3);
+    CHECK(rig.recover(true)==2);
+    rig.run();
+    CHECK((rig.ran==Tags{2,3,4,6}));
+    CHECK(a.slot(bad.fault_slot)==2 && !a.slot(writer.fault_slot) && !a.slot(reader.fault_slot));
+}
+
+static void recoveryLimits()
+{
+    /* Changing queues cannot dodge the connection's limit. The render server remains exempt. */
+    for(bool server:{false,true}) {
+        Rig rig;
+        Client a(rig,"client",server);
+        rig.hang_at=1;
+        const auto other=a.queue();
+        for(unsigned i=0;i<GpuConnection::MaxHangs;++i) {
+            a.submit(a.queue().handle,{{a.ib(1)}});
+            a.submit(other.handle,{{a.ib(2)}});
+            rig.run();
+            CHECK(rig.onRing()==2);
+            const bool revoked=!server && i+1==GpuConnection::MaxHangs;
+            CHECK(rig.recover(true)==(revoked?0u:1u));
+            rig.run();
+            CHECK(a.slot(other.value_slot)==i+1 && a.slot(other.fault_slot)==(revoked?i+1:0));
+            CHECK(rig.ran.size()==(revoked?i:i+1));
+        }
+        uint64_t value=0;
+        CHECK(a.submit(other.handle,{{a.ib(3)}},&value)==(server?kIOReturnSuccess:kIOReturnNotPermitted));
+        rig.run();
+    }
+
+    /* A close cannot reach the jobs still on the ring. A rewind brings them back after the close. */
+    Rig rig;
+    Client a(rig);
+    a.submit(a.queue().handle,{{a.ib(1)}});
+    a.submit(a.queue().handle,{{a.ib(2)}});
+    rig.hang_at=1;
+    rig.run();
+    CHECK(rig.onRing()==2);
+    a.quit();
+    CHECK(!rig.recover(true));
+    rig.run();
+    CHECK(rig.ran.empty() && rig.pages_done==1);
+}
+
 static void recovery()
 {
     Rig rig;
@@ -739,10 +829,10 @@ static void recovery()
     /* The guilty job says so before it counts as done, and signals. */
     CHECK(bad.slot(bq.fault_slot)==1 && bad.slot(bq.value_slot)==1 && bad.slot(flag.value_slot)==1);
     rig.run();
-    /* The rest of what its program had submitted goes the same way; everybody else's runs, once, in order. */
+    /* The rest of its queue goes the same way. The other queue still waits. */
     CHECK((rig.ran==Tags{1,3,5}));
     CHECK(good.slot(gq.value_slot)==3 && !good.slot(gq.fault_slot) && bad.slot(bq.value_slot)==2 && bad.slot(bq.fault_slot)==2);
-    CHECK(bad.slot(bad_other.value_slot)==1 && bad.slot(bad_other.fault_slot)==1 && bad.slot(flag.value_slot)==2);
+    CHECK(!bad.slot(bad_other.value_slot) && !bad.slot(bad_other.fault_slot) && bad.slot(flag.value_slot)==1);
     CHECK(rig.lines.size()==1 && rig.lines[0].find("bad[100]")!=std::string::npos);
     /* It may go on, unless it does it again and again. */
     bad.submit(bq.handle,{{bad.ib(6)}});
@@ -755,7 +845,10 @@ static void recovery()
         rig.recover(true);
         rig.run();
     }
+    /* Revocation releases even the other queue's held job, and bars every queue. */
+    CHECK(bad.slot(bad_other.value_slot)==1 && bad.slot(bad_other.fault_slot)==1 && bad.slot(flag.value_slot)==2);
     CHECK(bad.submit(bq.handle,{{bad.ib(7)}},&refused)==kIOReturnNotPermitted);
+    CHECK(bad.submit(bad_other.handle,{{bad.ib(7)}},&refused)==kIOReturnNotPermitted);
     good.submit(gq.handle,{{}});
     rig.run();
 
@@ -1053,7 +1146,7 @@ int main()
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
-    recovery();recoveryOfBoth();lostWriters();asleep();recovering();refusals();clocks();switching();
+    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();lostWriters();asleep();recovering();refusals();clocks();switching();
     a830HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;

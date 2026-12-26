@@ -42,7 +42,7 @@ void GpuScheduler::hurry(GpuJob *job)
         }
     };
     for(;job;) {
-        for(unsigned i=0;!job->skipped && i<job->waits;++i)if(job->wait()[i].timeline)need(job->wait()[i]);
+        for(unsigned i=0;i<job->waitCount();++i)if(job->wait()[i].timeline)need(job->wait()[i]);
         job=todo;
         if(todo)todo=todo->next_awaited;
     }
@@ -54,7 +54,7 @@ bool GpuScheduler::runnable(GpuJob *job)
     const unsigned ring=ringOf(job);
     if(__atomic_load_n(&job->marking,__ATOMIC_ACQUIRE) || (job->cold && !job->skipped) || !queue.before(job->value-1,ring) ||
         __atomic_load_n(&queue.on_ring,__ATOMIC_RELAXED)>=RingDepth)return false;
-    for(unsigned i=0;!job->skipped && i<job->waits;++i) {
+    for(unsigned i=0;i<job->waitCount();++i) {
         const GpuMoment &moment=job->wait()[i];
         if(moment.timeline && !moment.timeline->before(moment.value,ring))return false;
     }
@@ -182,7 +182,7 @@ GpuJob *GpuScheduler::takeDone()
     return done_.take();
 }
 
-GpuJob *GpuScheduler::rewind(bool blame,uint32_t *replayed)
+GpuJob *GpuScheduler::rewind(bool blame,Replay &replay)
 {
     complete();
     GpuJob *skipped=nullptr,*rest;
@@ -198,11 +198,15 @@ GpuJob *GpuScheduler::rewind(bool blame,uint32_t *replayed)
         for(Lane &lane:lanes_)back.add(lane.running);
         rest=back.first;
     }
-    uint32_t count=0;
+    replay={};
     if(skipped)for(unsigned i=0;i<skipped->signals;++i)skipped->signal()[i].timeline->forget();
     GpuJob **last=&rest;
     for(GpuJob *job=rest;job;job=job->next) {
-        count+=!skipped || job->owner!=skipped->owner;last=&job->next;
+        if(!job->skipped) {
+            if(!skipped || job->owner!=skipped->owner)++replay.others;
+            else if(job->queue!=skipped->queue)++replay.siblings;
+        }
+        last=&job->next;
         job->queue->forget();
         __atomic_store_n(&job->queue->on_ring,0,__ATOMIC_RELAXED);
         for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->forget();
@@ -214,6 +218,5 @@ GpuJob *GpuScheduler::rewind(bool blame,uint32_t *replayed)
     }
     __atomic_store_n(&rest_,0,__ATOMIC_RELAXED);
     eachPending([this](GpuJob *job) {if(job->rank==GpuJob::Desktop)hurry(job);});   /* what they wait for was on a ring */
-    *replayed=count;
     return skipped;
 }

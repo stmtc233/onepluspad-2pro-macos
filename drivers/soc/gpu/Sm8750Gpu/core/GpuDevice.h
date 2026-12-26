@@ -99,6 +99,8 @@ struct GpuConnection {
     GpuBuffer *idle=nullptr,**idle_last=&idle;         /* closed, or to be made purgeable, once the GPU is done with them */
     uint64_t bytes=0;                                  /* of wired buffers */
     GpuConnection *next=nullptr;
+
+    bool revoked() const {return hangs>=MaxHangs && !render_server;}
 };
 
 class GpuDevice final {
@@ -200,7 +202,7 @@ private:
     /* The line: jobs that come to run whatever any program does from now on, in the order in which that became certain. Only what is in it
      * holds others up. Both return the jobs to be marked. */
     GpuJob *lineUpLocked(GpuJobList &);
-    GpuJob *skipLocked(GpuConnection *);
+    GpuJob *skipLocked(GpuConnection *,const GpuTimeline *queue);
     void mark(GpuJob *);
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);

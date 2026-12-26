@@ -73,8 +73,9 @@ struct GpuBoCreated { uint64_t handle, iova, cpu, bytes; };
 enum GpuBoStateValue { GpuBoKeep, GpuBoVolatile, GpuBoEmpty };   /* MTLPurgeableState; leaving Empty backs the object again */
 struct GpuBoState { uint64_t handle; uint32_t state, zero; };
 
-/* value_slot: the newest job done. fault_slot: the newest job skipped, because it hung or faulted the GPU, because an unfinished job of its
- * connection did, or because there was no memory for its surfaces; stored before value_slot passes it. A skipped job still signals. */
+/* value_slot: the newest job done. fault_slot: the newest job skipped, stored before value_slot passes it. A hang or fault skips the
+ * unfinished jobs of that queue. Close or revocation skips the connection's queued work. A job can also lack memory for its surfaces.
+ * A skipped job still signals. */
 struct GpuQueueCreated { uint64_t handle; uint32_t value_slot, fault_slot; };
 
 struct GpuEventCreate { uint64_t initial; uint32_t port, zero; };    /* port: an event exported by another task, and initial zero; or zero */

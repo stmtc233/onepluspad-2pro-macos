@@ -21,11 +21,13 @@ struct GpuJob {
     GpuJob *next_marked=nullptr;                       /* jobs whose surfaces one thread marks */
     bool marking=false;                                /* that is not done: not on the ring yet */
     uint32_t cold=0;                                   /* of its surfaces, those whose pages are not the GPU's yet; under the scheduler's lock */
-    bool skipped=false;                                /* it runs nothing and waits for nothing, and still signals */
+    bool skipped=false;                                /* it runs nothing and still signals */
     bool stood=false;                                  /* the GPU was in it when a recovery that blamed nobody began */
     uint16_t ibs=0,surfaces=0,writes=0,signals=0;      /* writes: how many of its surfaces, the first ones, it writes */
     uint16_t waits=0;                                  /* one per surface, for the write it follows, and the caller's */
 
+    /* Each surface remembers only its latest writer. Even a skipped writer must retire after its predecessor. */
+    unsigned waitCount() const {return skipped?writes:waits;}
     GpuMoment *wait() {return reinterpret_cast<GpuMoment *>(this+1);}
     GpuMoment *signal() {return wait()+waits;}
     GpuSurface **surface() {return reinterpret_cast<GpuSurface **>(signal()+signals);}
@@ -64,8 +66,9 @@ public:
     /* False when the timeline has moved on since. */
     bool ran(const GpuMoment &,GpuRun *);
     /* The GPU stopped for a recovery. The job it stood in is skipped when the hang can be a job's fault (or it stood there twice); the rest
-     * go back to the front of the line. replayed: how many, without those of the same program. */
-    GpuJob *rewind(bool blame,uint32_t *replayed);
+     * go back to the front of the line. Other queues of the same connection can run again unless the connection is closed or revoked. */
+    struct Replay {uint32_t others=0,siblings=0;};
+    GpuJob *rewind(bool blame,Replay &replay);
     template<class F> void eachPending(F f) {for(GpuJob *job=pending_.first;job;job=job->next)f(job);}
     GpuSpin &completion() {return completion_;}
 
