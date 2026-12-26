@@ -99,7 +99,7 @@ UNANSWERED = {
     'AdrenoTexture': """
         canGenerateMipmapLevels generateMipmapLevel:slice: gpuAddress newCompressedTextureViewWithPixelFormat:textureType:level:slice:
         newTextureViewWithPixelFormat:resourceIndex: newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:
-        newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: resourceIndex uniqueIdentifier writeAccessPattern""",
+        newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: resourceIndex writeAccessPattern""",
     'AdrenoHeap': 'detachBacking replaceBackingWithRanges:readOnly:',
     'AdrenoResidencySet': 'currentGeneration expiredGeneration generationForAllocation: setCurrentGeneration: setExpiredGeneration:',
     'AdrenoIndirectCommands': 'gpuAddress resourceIndex',

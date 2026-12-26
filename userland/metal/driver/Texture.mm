@@ -728,6 +728,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 
 - (MTLResourceID)gpuResourceID { return _codes || _copied ? [_device resourceIDOfSpecial:self] : MTLResourceID{_slot}; }
 - (NSUInteger)gpuHandle { return self.gpuResourceID._impl; }
+// MetalSerializer and MetalTools send this without asking; IOGPUMetalTexture and MTLIOAccelTexture return self.
+- (uint64_t)uniqueIdentifier { return uintptr_t((__bridge void *)self); }
 - (uint32_t)swizzleKey {
     return uint32_t(_shape.swizzle.red) | _shape.swizzle.green << 8 | _shape.swizzle.blue << 16 | uint32_t(_shape.swizzle.alpha) << 24;
 }
