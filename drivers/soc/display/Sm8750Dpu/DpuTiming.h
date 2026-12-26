@@ -14,17 +14,24 @@ namespace timing {
 
 using namespace slices;
 
-constexpr unsigned kStillHz = 30;      // the slowest rate of the stock device tree's dfps list
+using sm8750dpu::kStillHz;
 constexpr uint32_t kLatchUs = 84000;   // msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS
 // INTF_CONFIG2 (sde_hw_intf_setup_timing_engine for DPU 12): the peripherals latch with the flush, and at INTF_PROG_DR_START's line.
 constexpr uint32_t kDynamicRefresh = 1u << 24 | 1u << 28;
+
+// Qualcomm sde_hw_intf_avr_setup(): whole scan lines of the mode at kStillHz, in its pixel clocks.
+constexpr uint32_t avrVtotal(const cold::LinkTiming &t, unsigned hz)
+{
+  const uint64_t lines = hz > kStillHz ? t.vtotal + cold::multFrac(t.vtotal, hz - kStillHz, kStillHz) : t.vtotal;
+  return uint32_t(lines * t.htotal);
+}
 
 // The next frame's fetch starts on the second line of the front porch, where the boot loader has it. sde_encoder_phys_vid.c's
 // programmable_fetch_get_num_lines() comes to the same line at 144 and 90 Hz, where the front porch is all there is to add.
 constexpr unsigned fetchLine(const cold::LinkTiming &t) { return t.vtotal - t.vfp + 1; }
 
 template <class Io>
-void stage(Io &io, const cold::Image &to)
+void stage(Io &io, const cold::Image &to, unsigned hz)
 {
   // Qualcomm dsi_ctrl_async_timing_update(), the clock's master first.
   for (unsigned l = 0; l < kPanelLinks; ++l) {
@@ -49,6 +56,7 @@ void stage(Io &io, const cold::Image &to)
     io.wr(intfReg(i, kIntfProgFetch), fetch * to.timing.htotal + 1);
     // One line earlier, sde's number, the engines take the words a frame after the hosts on this panel.
     io.wr(intfReg(i, kIntfProgDrStart), fetch);
+    io.wr(intfReg(i, kIntfAvrVtotal), avrVtotal(to.timing, hz));
   }
 }
 
@@ -72,7 +80,7 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
     if (line >= first && line <= last) break;
     io.irqRestore(interrupts);
   }
-  stage(io, next);
+  stage(io, next, to.hz);
   io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
   io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
   io.irqRestore(interrupts);
@@ -101,7 +109,7 @@ bool prepareStill(Io &io, unsigned ctl, const Mode &mode)
   for (unsigned l = 0; l < kPanelLinks; ++l) io.wr(dsiReg(l, kDsiVidCfg0), io.rd(dsiReg(l, kDsiVidCfg0)) | kDsiVidAvr);
   for (unsigned i = 1; i <= kPanelLinks; ++i) {
     io.wr(intfReg(i, kIntfAvrMode), 0);
-    io.wr(intfReg(i, kIntfAvrVtotal), now.intf.vsyncPeriod / kStillHz * mode.hz);   // pixel clocks: the same in every mode
+    io.wr(intfReg(i, kIntfAvrVtotal), avrVtotal(now.timing, mode.hz));
   }
   io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
   io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);

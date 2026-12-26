@@ -42,7 +42,7 @@ struct Lit {
       for (auto &w : dsi) r[dsiReg(l, w[0])] = w[1];
       const uint32_t intf[][2] = {{kIntfHsyncCtl, im.intf.hsyncCtl}, {kIntfVsyncPeriod, im.intf.vsyncPeriod}, {kIntfVsyncWidth, im.intf.vsyncWidth},
                                   {kIntfDispVStart, im.intf.dispVStart}, {kIntfDispVEnd, im.intf.dispVEnd}, {kIntfDispHctl, im.intf.dispHctl},
-                                  {kIntfDataHctl, im.intf.dataHctl}};
+                                  {kIntfDataHctl, im.intf.dataHctl}, {kIntfAvrVtotal, timing::avrVtotal(im.timing, m.hz)}};
       for (auto &w : intf) r[intfReg(l + 1, w[0])] = w[1];
     }
   }
@@ -170,14 +170,42 @@ static void testModes()
 
 static void testStill()
 {
+  const auto checkAvrVtotal = [](Lit &p, const Mode &m) {
+    cold::Image im;
+    CHECK(cold::image(m, &im));
+    // Independently computed whole-line totals for Erhai's modes at 30 Hz (sde_hw_intf_avr_setup):
+    // 120 Hz: 10632 * 712, 144 Hz: 11904 * 636, 90 Hz: 7440 * 1016.
+    const uint32_t want = m.hz == 120 ? 7569984u : m.hz == 144 ? 7570944u : 7559040u;
+    for (unsigned i = 1; i <= 2; ++i) {
+      const uint32_t got = p.live[intfReg(i, kIntfAvrVtotal)];
+      CHECK(got == want && got % im.timing.htotal == 0);
+      CHECK(got * kPixelNs * timing::kStillHz > 0.99e9 && got * kPixelNs * timing::kStillHz < 1.01e9);
+    }
+  };
   for (const Mode &m : kModes) {
     Lit p(0.3);
     if (&m != kModes) CHECK(!timing::change(p, kCtl, kModes[0], m));
     p.live[intfReg(1, kIntfAvrVtotal)] = p.live[intfReg(2, kIntfAvrVtotal)] = 0;
     CHECK(timing::prepareStill(p, kCtl, m) && !p.flush);
-    for (unsigned i = 1; i <= 2; ++i) CHECK(p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz > 0.99e9 &&
-                                            p.live[intfReg(i, kIntfAvrVtotal)] * kPixelNs * timing::kStillHz < 1.01e9);
+    checkAvrVtotal(p, m);
     CHECK((p.regs[dsiReg(0, kDsiVidCfg0)] & p.regs[dsiReg(1, kDsiVidCfg0)]) == kDsiVidAvr);
+  }
+  // Switching modes after prepareStill() updates INTF_AVR_VTOTAL on both INTFs without calling prepareStill() again.
+  {
+    Lit p(0.3);
+    CHECK(timing::prepareStill(p, kCtl, kModes[0]));
+    checkAvrVtotal(p, kModes[0]);
+    for (unsigned next : {2u, 1u, 0u}) {
+      const unsigned prev = next == 2u ? 0u : next == 1u ? 2u : 1u;
+      CHECK(!timing::change(p, kCtl, kModes[prev], kModes[next]));
+      checkAvrVtotal(p, kModes[next]);
+    }
+  }
+  // Switching modes without a prior prepareStill() also programs an aligned INTF_AVR_VTOTAL.
+  {
+    Lit p(0.3);
+    CHECK(!timing::change(p, kCtl, kModes[0], kModes[2]));
+    checkAvrVtotal(p, kModes[2]);
   }
   Lit deaf(0);
   deaf.deaf = true;
