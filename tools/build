@@ -1067,6 +1067,10 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         # hypervisor's idle states and calls into the secure firmware can hold a CPU longer: 0 is the second that a virtual machine
         # gets (osfmk/arm/model_dep.c DebuggerXCallEnter).
         args += ' ml-timeout-debug-ack=0'
+        # Apple signs in 16 KiB pages and this kernel checks 4 KiB ones, so it reads and hashes a signed file whole before its first use
+        # (bsd/kern/ubc_subr.c cs_native4k_prepare); for the dyld cache launchd waits on that. One thread for each core of the SM8750's
+        # six-core cluster; the same blocks are verified as with one.
+        args += ' cs-native4k-threads=6'
         if rtc:
             args += f' sm8750-rtc=1 sm8750-rtc-sdam-offset={rtc["sdam_offset"]:#x}'
         if reset.get('cause_record'):
