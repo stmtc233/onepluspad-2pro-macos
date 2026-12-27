@@ -603,7 +603,7 @@ class SystemUpdate:
         try:
             yield
         except SystemExit as refusal:
-            raise ValueError(f'{refusal}; the installed system disk was not changed') from None
+            raise ValueError(f'{refusal}; nothing of this change was written to the system disk') from None
 
     def system(self, volumes):
         return {slot: volumes[slot][1] for slot in SYSTEM_SLOTS}

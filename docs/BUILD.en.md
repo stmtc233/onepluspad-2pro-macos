@@ -441,16 +441,16 @@ Then, as the new version's changelog says, [upgrade with update](#upgrading-with
 
 ### Upgrading with update
 
-`update` keeps your files and settings: it never writes the Data volume, which holds them, and it does not change the partition layout or touch Android or Linux. It replaces the boot components, `BOOT.BIN`, `VERSION` and `UniXNU.efi` on the ESP (and `Ext4Dxe.efi` with Linux) with the scan of the system that an update on the tablet needs, and `boot_a` when needed. When the new version brings another macOS (or another assembly of it), it also replaces the system on the `macos` partition: the System and Preboot volumes, in the same APFS container as the Data volume. It reads the installed system disk to decide: a disk laid out otherwise (another size, or System and Preboot volumes not where this version replaces them) is refused, with nothing written, and then needs [reinstalling macOS only](#reinstalling-macos-only).
+`update` keeps your files and settings: it never writes the Data volume, which holds them, and it does not change the partition layout or touch Android or Linux. It replaces the boot components, `BOOT.BIN`, `VERSION` and `UniXNU.efi` on the ESP (and `Ext4Dxe.efi` with Linux) with the scan of the system that an update on the tablet needs, and `boot_a` when needed. When the new version brings another macOS (or another assembly of it), it also replaces the system on the `macos` partition: the System and Preboot volumes, in the same APFS container as the Data volume. It also adds the iSCPreboot volume that the iBoot system container of an earlier version lacks, which costs 30 seconds at every start. It reads the installed system disk to decide: a disk laid out otherwise (another size, or System and Preboot volumes not where this version replaces them) is refused, with nothing written, and then needs [reinstalling macOS only](#reinstalling-macos-only).
 
-Replacing the system needs the installation bundle `bundle-<layout>`, which carries the system disk, and as much free space in the container as the new system takes (about 20 GiB), and on the host as much as the bundle's `disk.sparse`. `--update-only` on `tools/build bundle` writes `update-<layout>`, without the system disk: it updates the boot components of the same system only. Put the tablet in fastboot and preview:
+Replacing the system needs the installation bundle `bundle-<layout>`, which carries the system disk, and as much free space in the container as the new system takes (about 20 GiB), and on the host as much as the bundle's `disk.sparse`. `--update-only` on `tools/build bundle` writes `update-<layout>`, without the system disk: it only updates the boot components of the same system and adds the volumes its iBoot system container lacks. Put the tablet in fastboot and preview:
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
   --work ~/erhai-macos/update
 ```
 
-The preview prints `Installed VERSION: …`, `Candidate VERSION: …`, `Project image: … -> …`, a `System: …` line (`System: OLD -> NEW: the System and Preboot volumes are replaced …` with how much it writes, or that the macos partition is not written), `boot_a: unchanged` or `boot_a: re-hook required`, and ends with `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`. Then execute:
+The preview prints `Installed VERSION: …`, `Candidate VERSION: …`, `Project image: … -> …`, a `System: …` line (`System: OLD -> NEW: the System and Preboot volumes are replaced …` with how much it writes, or that the System and Preboot volumes are not written), `boot_a: unchanged` or `boot_a: re-hook required`, and ends with `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`. Then execute:
 
 ```sh
 python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
@@ -474,7 +474,7 @@ The project's own components (graphics driver, Wi‑Fi and Bluetooth services, c
 
 **Layouts with Linux**: from 0.14.0 the boot guard counts live in the `macos_nvram` partition, and `boot-switch` in Ubuntu has to follow, or Ubuntu stops at the boot menu after starting twice. After the upgrade, get the same version's source in the tablet's Ubuntu, run `sudo apt install gcc python3`, then `sudo tools/boot-switch/linux/install` in the source directory.
 
-**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, unless the update replaced the system. To go back to an earlier version, run `update` with its installation bundle: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
+**Going back**: when a new version fails to start twice in a row, the boot firmware switches to `BOOT.PREV.BIN`, the previous version, by itself, unless the update replaced the system. To go back to an earlier version, run `update` with its installation bundle and the `tools/install` of the same version: it keeps the Data volume, and puts the earlier macOS back when that version has another. What applications of the newer macOS have upgraded, such as the Photos or Mail library, may not open in the earlier one.
 
 ### Reinstalling macOS only
 
@@ -539,7 +539,7 @@ When a new version fails to start twice in a row, the boot firmware first switch
   ```
 
   It starts the RAM installer environment, prints the current partition table, checks the memory map and returns to fastboot.
-- After an upgrade: run `update` again with the old installation bundle.
+- After an upgrade: run `update` again with the old installation bundle and the `tools/install` of the same version.
 - Back to stock Android: see [Restoring Android](#restoring-android-from-a-computer); this erases data.
 - Install again: follow [Installation](#installing-from-a-computer) with a new `--work`; this erases data.
 
@@ -951,7 +951,7 @@ Hardware the board does not have is left out: its whole section in `board.toml` 
 
 For a device without an ESP, use `tools/build boot` without `--esp`, which puts the kernel collection behind the UEFI, without a system disk, and then `tools/boot-hook.py --no-android --ram`, which puts Stage 0 in front. The image is for `fastboot boot` only. Its Stage 0 can be built with `tools/build stage0 --reboot-to-bootloader`: it first sets the PMIC's reboot reason to bootloader, so that every later reset stops in fastboot. Leave the option out for what goes into `boot_a`.
 
-`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and the Python that `tools/installer/boot_slot.py` needs.
+`tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and what `tools/installer/boot_slot.py` and `tools/installer/isc_volumes.py` need: Python, `mkapfs` and `unshare`, with the repository's sources in `/opt/erhai/src` and `mkapfs` in `/opt/erhai/bin`.
 
 The board's own drivers are in the `drivers` directory of `modules.toml`, one subdirectory with a `compile.py` per group. Backlight, touchscreen and keyboard drivers register under the service names in `drivers/common/include/Sm8750BoardServices.h`, by which the shared drivers and tools find them. Drivers of touch controllers share `drivers/common/touch`: the SPI bus on GPIO pins, the HID touch screen and the sleep and wake state machine. A group that uses it lists the directory in `uses`.
 

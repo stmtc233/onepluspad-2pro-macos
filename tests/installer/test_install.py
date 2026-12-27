@@ -85,6 +85,10 @@ def mark_boot(app):
     return f'python3 {main.boot_slot.TOOL} {CFG["disk"]}{app.channel.table.part("macos_esp").number}'
 
 
+# The command that adds the volumes the iBoot system container lacks.
+COMPLETE_ISC = f'python3 {main.isc_volumes.TOOL}'
+
+
 def captured(table):
     lines = [f'Disk {CFG["disk"]}: {table.sectors} sectors, 473.8 GiB',
              'Sector size (logical/physical): 4096/4096 bytes',
@@ -296,6 +300,7 @@ class FakeSerial:
         self.files['/run/esp/' + sensors.PACK] = b'installed pack'
         self.files['/run/esp/' + identity.FILE] = INSTALLED_IDENTITY
         self.files['/sys/firmware/fdt'] = FDT_12
+        self.files[main.isc_volumes.TOOL] = b''
         self.sensors_fail = False
         self.android_archive_fail = False
         self.sdam = bytearray(8)
@@ -837,7 +842,7 @@ class Acceptance(unittest.TestCase):
             (LOG_DIR / (self.id().split('.')[-1] + '.log')).write_text(self.log.getvalue())
 
     def writes(self, app):
-        return [c for c in app.channel.commands if ('--setrw' in c or '--delete=' in c or
+        return [c for c in app.channel.commands if ('--setrw' in c or c == COMPLETE_ISC or '--delete=' in c or
                 'mount -t vfat -w' in c)] + [
                 c for c in app.fb.commands if 'flash' in c or 'erase' in c]
 
@@ -2750,7 +2755,7 @@ class Acceptance(unittest.TestCase):
 
     @both_formats
     def test_update_replaces_another_system_and_keeps_the_same(self):
-        # The same system: the macos partition is not written. Another one (its System volume, or the programs VERSION records, or
+        # The same system: its volumes are not written. Another one (its System volume, or the programs VERSION records, or
         # none recorded, or --reinstall-system): an update bundle refuses; the installation bundle writes the system images from
         # fastboot, then the ESP with the scan of the new system, and the previous BOOT.BIN, which was for the replaced system, goes.
         cases = [('same', None), ('volume', None), ('code', dict(root_code_sha256='d' * 64)), ('absent', {}),
@@ -2772,6 +2777,7 @@ class Acceptance(unittest.TestCase):
                         self.assertFalse(self.writes(app))
                         continue
                     self.run_app(app)
+                    self.assertEqual(app.channel.commands.count(COMPLETE_ISC), int(apply))
                     for role, name in main.SCAN_FILES.items():
                         self.assertEqual(app.channel.files.get(f'/run/esp/{main.SCAN}/{name}'),
                                          app.file(role).read_bytes() if apply else None)
@@ -2787,6 +2793,41 @@ class Acceptance(unittest.TestCase):
                     self.assertFalse((app.work / 'system-update').exists())
                     self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', app.channel.files)
                     self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+
+    def test_an_installer_image_without_the_tool_is_refused_before_any_write(self):
+        FakeSystem.changed = not self.update_only
+        app = self.app(action='update', apply=True)
+        del app.channel.files[main.isc_volumes.TOOL]
+        with self.assertRaisesRegex(ValueError, 'installer environment has no'):
+            self.run_app(app)
+        self.assertFalse(self.writes(app))
+
+    def test_a_failure_to_add_volumes_leaves_boot_a_as_it_was(self):
+        app = self.app(action='update', apply=True)
+        app.keeps_boot = lambda copy: False
+        before, run = app.channel.live['boot_a'], app.channel.run
+
+        def fail(command, **kwargs):
+            if command == COMPLETE_ISC:
+                raise RuntimeError('refused')
+            return run(command, **kwargs)
+        app.channel.run = fail
+        with self.assertRaisesRegex(RuntimeError, 'refused'):
+            self.run_app(app)
+        self.assertEqual(app.channel.live['boot_a'], before)
+        self.assertFalse([c for c in app.fb.commands if 'flash' in c])
+
+    def test_volumes_are_added_only_to_a_partition_of_the_macos_name_and_type(self):
+        table = installed_table('macos')
+        device = lambda table: main.isc_volumes.macos_device(   # noqa: E731
+            types.SimpleNamespace(run=lambda command, quiet: captured(table)))
+        self.assertEqual(device(table), CFG['disk'] + str(table.part(MACOS_NAME).number))
+        for change in (dict(name='other'), dict(kind=TYPES['linux_data'])):
+            wrong = replace(table, parts=[replace(p, **change) if p.name == MACOS_NAME else p for p in table.parts])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                device(wrong)
+        with self.assertRaisesRegex(ValueError, 'not installed'):
+            device(stock_table())
 
     def test_update_commits_the_system_only_when_it_reads_back(self):
         FakeSystem.changed = True

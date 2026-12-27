@@ -30,6 +30,7 @@ import urllib.request
 import uuid
 import zlib
 
+import isc_volumes
 import main
 import macos_release
 import system_disk
@@ -745,9 +746,6 @@ class TabletInstaller(main.Installer):
         print('Installation written; boot_a written last and read back.', flush=True)
         self.fb.run('reboot')
 
-    def macos_device(self):
-        return CFG['disk'] + str(self.table.part(MACOS_NAME).number)
-
     def macos_change(self, version):
         """The free pieces assemble_beside() works in, and what the interface shows of a change from VERSION's macOS."""
         assembly = self.assembly()
@@ -806,10 +804,6 @@ class TabletInstaller(main.Installer):
             self.events.step('boot')
         if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
             self.write_boot(False)
-        assembly = self.assembly()
-        volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
-        if volumes:
-            self.write_store(volumes, volumes.STEPS)
         super().update()
 
     def downloads(self):
@@ -843,8 +837,7 @@ class TabletInstaller(main.Installer):
     def read_macos(self, blocks):
         blocks = set(blocks)
         self.blocks_read = getattr(self, 'blocks_read', 0) + len(blocks)
-        with self.path(self.macos_device()).open('rb') as disk:
-            return {block: os.pread(disk.fileno(), system_disk.PAGE, block * system_disk.PAGE) for block in blocks}
+        return isc_volumes.read_blocks(self.path(self.macos_device()), blocks)
 
     def macos_digest(self, blocks):
         digest, data = hashlib.sha256(), self.read_macos(blocks)
@@ -871,22 +864,9 @@ class TabletInstaller(main.Installer):
             done += pages
             before, stages = assembly['BESIDE_STAGES'], assembly['STAGES']
             self.transferred('assemble', before * update.pages + (stages - before) * done, stages * update.pages)
-        self.write_store(update, steps, wrote)
+        isc_volumes.write_store(self.channel, self.macos_device(), update, steps, wrote)
         if 'pages' in steps:
             self.events.step('boot')
-
-    def write_store(self, update, steps, wrote=None):
-        """Write STEPS of a StoreUpdate to the partition, each on the disk before the next, and forget this kernel's copy of it."""
-        device = self.macos_device()
-        self.channel.run('blockdev --setrw ' + CFG['disk'])
-        with self.path(device).open('r+b', buffering=0) as disk:
-            for step in steps:
-                for block, data in update.blocks(step):
-                    need(os.pwrite(disk.fileno(), data, block * system_disk.PAGE) == len(data), f'Short write to {device}')
-                    if wrote and step == 'pages':
-                        wrote(len(data) // system_disk.PAGE)
-                os.fsync(disk.fileno())
-        self.channel.run(f'blockdev --flushbufs {device}')
 
     def update_boot(self, boot_target, backup, backed_up, replaced, esp_device):
         """boot_a re-hooked for this release, sealed with the boot version of the boot_a it replaces; on a failed write,

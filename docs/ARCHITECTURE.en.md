@@ -137,7 +137,7 @@ Packing checks entry by entry that the trust cache in the boot payload covers ev
 
 This project's own components (the user-space parts of the drivers, the graphics plug-in, the Wi‑Fi and Bluetooth services, the camera app, command-line tools, peripheral firmware, startup scripts) are packed into a read-only project image inside `BOOT.BIN`. At boot it is shown read-only over the project's own directories, such as `/opt/erhai`, `/Library/Application Support/onepluspad-2pro-macos` and a few firmware directories; the list is `PROJECT_MOUNTS` in `tools/build-support/desktop.py`. Shared directories such as `/usr/local/bin` and Applications stay writable and hold only links into `/opt/erhai`, checked at every boot.
 
-The reason: an update that keeps macOS replaces only files on the ESP and never writes the system disk. With the components in `BOOT.BIN`, replacing `BOOT.BIN` replaces them together with their trust cache, and the user data on the system disk is not touched.
+The reason: an update that keeps macOS replaces only the boot components, adds the volumes the iBoot system container lacks, if any, and never writes the System and Data volumes. With the components in `BOOT.BIN`, replacing `BOOT.BIN` replaces them together with their trust cache, and the user data on the system disk is not touched.
 
 ## Graphics
 

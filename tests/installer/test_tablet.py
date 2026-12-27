@@ -82,7 +82,6 @@ class Tablet:
         self.events = []
         self.mark_report = 'boot_a marked'
         self.free = [48]       # the free runs of the macOS container, GiB
-        self.lacks_volume = False   # the iBoot system container is an earlier version's
         self.at_commit = None  # the ESP as another macOS is committed
         self.checked = []      # the partitions fsck.fat ran on
         self.kernel_log = ''
@@ -94,6 +93,9 @@ class Tablet:
             '{"version": "0.16.0", "url": "https://release.example/installer.img"}')
         (self.root / 'proc/cmdline').write_text(ABL + '\n')
         (self.root / 'run/erhai').mkdir()
+        tool = self.root / main.isc_volumes.TOOL.lstrip('/')
+        tool.parent.mkdir(parents=True)
+        tool.touch()
         (self.root / 'run/erhai/abl-cmdline').write_text(ABL + '\n')
         (self.root / 'proc/meminfo').write_text('MemTotal:       11706016 kB\n')
         (self.root / 'sys/firmware/fdt').write_bytes(host.FDT_12)
@@ -210,6 +212,9 @@ class FakeShell(LocalSerial):
         if words[:2] == ['python3', main.boot_slot.TOOL]:
             t.events.append(('mark-boot', t.name(words[2])))
             return t.mark_report
+        if words[:2] == ['python3', main.isc_volumes.TOOL]:
+            t.events.append(('isc',))
+            return ''
         if words[0] in ('sync', 'mkdir') and words[-1] == tablet.ESP_MOUNT:
             if not self.path(tablet.ESP_MOUNT).is_symlink():
                 self.path(tablet.ESP_MOUNT).mkdir(parents=True, exist_ok=True)
@@ -331,14 +336,6 @@ class FakeSystem:
     def set_aside(self, sizes):
         room = sum(size // 24 for size in self.tablet.free) >= len(sizes)
         return [(1000 * i, size // BLOCK) for i, size in enumerate(sizes, 1)] if room else None
-
-    def complete_isc(self, mkapfs, uuids):
-        assert mkapfs.name == 'mkapfs' and 'iSCPreboot' in uuids
-        if not self.tablet.lacks_volume:
-            return None
-        self.tablet.lacks_volume = False
-        self.tablet.events.append(('isc',))
-        return types.SimpleNamespace(STEPS=('pages', 'commit'), pages=1, blocks=lambda step: [(3, step.encode().ljust(BLOCK, b'\0'))])
 
     def replace(self):
         page = lambda text: text.ljust(BLOCK, b'\0')   # noqa: E731
@@ -969,11 +966,9 @@ class TabletFlows(unittest.TestCase):
         t, _ = self.install('android-macos')
         boot = self.boot_a(t)
         t.events.clear()
-        t.lacks_volume = True
         app = self.installer(t, 'update')
         self.run_installer(app)
         self.assertEqual([e for e in t.events if e[0] == 'isc'], [('isc',)])
-        self.assertTrue(t.macos().read_bytes()[3 * BLOCK:].startswith(b'commit'))
         files = self.esp_files(t)
         self.assertEqual(files['EFI/DARWIN/BOOT.BIN'], b'payload test-update')
         self.assertEqual(files['EFI/DARWIN/BOOT.PREV.BIN'], b'payload test-new')

@@ -46,6 +46,7 @@ from layout import (
 )
 import boot_slot
 import identity
+import isc_volumes
 import sensors
 from sparse import encode, logical_size, zero_image
 from transport import CHUNK, Fastboot, Serial, intact, preflight, quote
@@ -127,7 +128,8 @@ ESP_FILES = (('payload', 'EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/BOOT.PREV.BIN'), ('v
              *((role, f'{SCAN}/{name}', None) for role, name in SCAN_FILES.items()))
 # An update that replaced the system and then could not write boot_a keeps the ESP files that go with the new system.
 REPLACED_ROLLBACK = ('was restored; the system was replaced, so the ESP keeps this bundle\'s BOOT.BIN, which goes with it. To go '
-                     'back, run update with the previous installation bundle: it puts that system back and keeps the Data volume')
+                     'back, run update with the previous installation bundle and the tools/install of its version: it puts that '
+                     'system back and keeps the Data volume')
 
 
 UPDATE_FILES = dict(installer='installer.img', payload='BOOT.BIN', version='VERSION', stage0='stage0.bin',
@@ -1070,6 +1072,9 @@ class Installer:
                   ' -> ' + self.manifest['project_sha256'])
         return installed
 
+    def macos_device(self):
+        return CFG['disk'] + str(self.table.part(MACOS_NAME).number)
+
     def macos_blocks(self, blocks, into):
         """Run INTO on the tablet over BLOCKS of the macos partition, read in block order (a pipeline's stage): its output."""
         runs = []
@@ -1080,7 +1085,7 @@ class Installer:
                 runs.append([block, 1])
         listing = ''.join(f'{start} {count}\n' for start, count in runs).encode()
         self.channel.run(f"printf 'READY\\n'; head -c {len(listing)} > /run/blocks", data=listing, quiet=True)
-        device = CFG['disk'] + str(self.table.part(MACOS_NAME).number)
+        device = self.macos_device()
         return self.channel.run(f'while read start count; do dd if={device} bs=4096 skip=$start count=$count 2>/dev/null; '
                                 f'done < /run/blocks | {into}', timeout=600, quiet=True)
 
@@ -1110,6 +1115,9 @@ class Installer:
         """Upgrade ESP components in place, replace the System and Preboot volumes when the bundle's system is another (the
         Data volume stays), and re-hook Stage 0 / UEFI in boot_a after trial boot if needed."""
         self.check_memory()
+        need(self.channel.run(f'if [ -f {isc_volumes.TOOL} ]; then echo present; fi') == 'present',
+             f'The installer environment has no {isc_volumes.TOOL}: an installer.img goes with the tools/install of its own version; '
+             'nothing was written')
         installed = self.installed_version()
         systems = LAYOUT_SYSTEMS[self.manifest['layout']]
         need((self.existing == 'linux-macos') == ('linux' in systems), 'Linux presence differs from bundle layout')
@@ -1127,7 +1135,7 @@ class Installer:
             plan, new_system = system.replace()
             gib = (plan['metadata_blocks'] + plan['data_blocks']) * system_disk.PAGE / GIB
             print(f'System: {plan["installed"][0]} -> {plan["new"][0]}: the System and Preboot volumes are replaced in '
-                  f'checkpoint {plan["xid"][1]}; the Data volume and the other volumes are not written', flush=True)
+                  f'checkpoint {plan["xid"][1]}; the Data volume and the others beside them are not written', flush=True)
             self.preview(f'read {self.blocks_read} blocks of the macos partition (done); the installed Preboot volume was last '
                          f'written by {", ".join(plan["preboot_writers"])}')
             self.preview(f'write {plan["metadata_blocks"]} metadata and {plan["data_blocks"]} data blocks ({gib:.1f} GiB) '
@@ -1142,7 +1150,7 @@ class Installer:
                 self.preview(command)
             self.preview('remove EFI/DARWIN/BOOT.PREV.BIN (the previous BOOT.BIN is for the replaced system)')
         else:
-            print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the macos partition is not written', flush=True)
+            print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the System and Preboot volumes are not written', flush=True)
         managed = [(role, rel, None if replace and role == 'payload' else previous)
                    for role, rel, previous in ESP_FILES if role in self.manifest['files']]
 
@@ -1166,6 +1174,7 @@ class Installer:
         for _, rel, prev_rel in managed:
             keep = f'mv /run/esp/{rel} /run/esp/{prev_rel} && sync; ' if prev_rel else ''
             self.preview(f'when /run/esp/{rel} changes: {keep}mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
+        self.preview('add to the iBoot system container on the macos partition the volumes it lacks, if any')
         self.preview('when this bundle changes boot_a: re-hook boot_a, park installer.img (with the boot '
                      'version properties of the re-hooked image) in boot_a, '
                      f'trial-boot with "{TRIAL_BOOT_ARGS}", verify the boot guard counters clear, '
@@ -1245,6 +1254,10 @@ class Installer:
         if changed:
             self.name_files([(rel, prev_rel if role in live and rel not in before else None) for role, rel, prev_rel in changed],
                             esp_device, replace)
+
+        # The tool reads the store anew, as the system written above marked its pages there. Before boot_a: a failure here must not
+        # come between writing boot_a and marking it.
+        print(self.channel.run(f'python3 {isc_volumes.TOOL}'), flush=True)
 
         if boot_target is not None:
             # The saved VERSION names the system the saved BOOT.BIN is for.

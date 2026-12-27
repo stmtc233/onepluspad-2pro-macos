@@ -1012,7 +1012,7 @@ run = "python3 tests/image/test_system_update.py"
 
 [[test]]
 name = "system-swap"
-paths = ["tests/image/test_system_swap.py", "image/system_disk.py", "image/apfs-tools/", "pins/image-tools.lock.toml"]
+paths = ["tests/image/test_system_swap.py", "image/system_disk.py", "tools/installer/isc_volumes.py", "image/apfs-tools/", "pins/image-tools.lock.toml"]
 needs = ["APFSPROGS"]
 run = "python3 tests/image/test_system_swap.py"
 
