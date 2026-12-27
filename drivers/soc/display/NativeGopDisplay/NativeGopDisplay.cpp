@@ -3244,10 +3244,11 @@ void NativeGopDisplay::holdFrame(bool hold)
 bool NativeGopDisplay::copyScanout(const Sm8750DpuFlipRequest &request)
 {
     const uint64_t bytes = gopcompose::scanoutBytes(request.rowBytes, request.height, request.flagsBytes);
-    const uint64_t capacity = (bytes + 16383) & ~16383ull;
+    const uint64_t capacity = (bytes + page_size - 1) & ~uint64_t(page_size - 1);
     if (!fHeldMemory || fHeldMemory->getLength() != capacity) {   // Sm8750Dpu keeps the one before while it has a window
         OSSafeReleaseNULL(fHeldMemory);
-        fHeldMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, capacity, 16384);
+        // Aligned above page_size, XNU looks for physically contiguous memory (IOBufferMemoryDescriptor::initWithPhysicalMask).
+        fHeldMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, capacity, page_size);
     }
     auto *memory = static_cast<IOMemoryDescriptor *>(request.memory);
     IOMemoryMap *map = fHeldMemory && memory ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
@@ -3274,9 +3275,11 @@ void NativeGopDisplay::showHeldFrame()
     const bool shown = dpuFlip(fFlippedSurface, &request, false, scaled ? &fFlippedGeometry : nullptr, false, nullptr, nullptr, nullptr, true);
     if (shown)
         fHeld.hold();
+    else
+        GOPLOG("the frame before a mode change stays in WindowServer's surface: %s\n", fHeldMemory ? sm8750DpuFlipResultName(request.result) : "no memory");
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-    erhaiTrace(fTrace, kErhaiTraceFrameHeld, shown, uint32_t(ns / 1000), fHeldMemory ? uint32_t(fHeldMemory->getLength()) : 0);
+    erhaiTrace(fTrace, kErhaiTraceFrameHeld, shown, uint32_t(ns / 1000), request.latchUs);
 }
 
 // Before a mode change, on the caller's thread and outside the gate: returns once WindowServer's surfaces are off the panel.
