@@ -64,6 +64,96 @@ static VOID prepare_boot_screen(VOID)
     (VOID)gop->Blt(gop, &black, EfiBltVideoFill, 0, 0, 0, 0, w, h, 0);
 }
 
+struct boot_ui {
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+    DARWIN_PROGRESS_LAYOUT Layout;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *BarBuf;
+    UINT32 DrawnPx;
+    BOOLEAN Active;
+};
+
+static BOOLEAN boot_ui_draw_splash(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, UINT32 w, UINT32 h, EFI_HANDLE volume)
+{
+    VOID *raw = NULL;
+    UINTN raw_size = 0;
+    if (!DarwinReadSplash(volume, &raw, &raw_size)) return FALSE;
+    DARWIN_SPLASH_INFO info;
+    if (darwin_splash_parse((const UINT8 *)raw, raw_size, &info) != NULL ||
+        info.Width > w || info.Height > h) {
+        FreePool(raw);
+        return FALSE;
+    }
+    UINTN pixels = (UINTN)info.Width * (UINTN)info.Height;
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *buf = AllocatePool(pixels * sizeof(*buf));
+    BOOLEAN ok = buf != NULL && darwin_splash_decode_bgra(&info, (UINT32 *)buf, pixels);
+    if (ok) {
+        UINTN sx = (w - info.Width) / 2U;
+        UINTN sy = (h - info.Height) / 2U;
+        ok = !EFI_ERROR(gop->Blt(gop, buf, EfiBltBufferToVideo, 0, 0, sx, sy, info.Width, info.Height,
+                                 info.Width * sizeof(*buf)));
+    }
+    if (buf) FreePool(buf);
+    FreePool(raw);
+    return ok;
+}
+
+static VOID boot_ui_begin(struct boot_ui *ui, EFI_HANDLE volume)
+{
+    ZeroMem(ui, sizeof(*ui));
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+    if (EFI_ERROR(gBS->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&gop)) ||
+        !gop || !gop->Mode || !gop->Mode->Info) {
+        return;
+    }
+    UINT32 w = gop->Mode->Info->HorizontalResolution;
+    UINT32 h = gop->Mode->Info->VerticalResolution;
+    if (!darwin_progress_compute_layout(w, h, ERHAI_DISPLAY_SCALE, &ui->Layout)) return;
+    (VOID)boot_ui_draw_splash(gop, w, h, volume);
+    UINTN pixels = (UINTN)ui->Layout.BarW * (UINTN)ui->Layout.TrackH;
+    ui->BarBuf = AllocatePool(pixels * sizeof(*ui->BarBuf));
+    if (!ui->BarBuf || !darwin_progress_render_bar_bgra(&ui->Layout, 0U, (UINT32 *)ui->BarBuf, pixels)) {
+        if (ui->BarBuf) {
+            FreePool(ui->BarBuf);
+            ui->BarBuf = NULL;
+        }
+        return;
+    }
+    (VOID)gop->Blt(gop, ui->BarBuf, EfiBltBufferToVideo, 0, 0,
+                   ui->Layout.BarX, ui->Layout.TrackY, ui->Layout.BarW, ui->Layout.TrackH,
+                   ui->Layout.BarW * sizeof(*ui->BarBuf));
+    ui->Gop = gop;
+    ui->Active = TRUE;
+}
+
+static VOID boot_ui_set_progress(struct boot_ui *ui, UINT32 value_1024)
+{
+    if (!ui || !ui->Active || !ui->BarBuf) return;
+    UINT32 target = darwin_progress_fill_px(ui->Layout.BarW, value_1024);
+    if (target <= ui->DrawnPx) return;
+    UINTN pixels = (UINTN)ui->Layout.BarW * (UINTN)ui->Layout.TrackH;
+    if (!darwin_progress_render_bar_bgra(&ui->Layout, value_1024, (UINT32 *)ui->BarBuf, pixels)) return;
+    (VOID)ui->Gop->Blt(ui->Gop, ui->BarBuf, EfiBltBufferToVideo, 0, 0,
+                       ui->Layout.BarX, ui->Layout.TrackY, ui->Layout.BarW, ui->Layout.TrackH,
+                       ui->Layout.BarW * sizeof(*ui->BarBuf));
+    ui->DrawnPx = target;
+}
+
+static VOID boot_ui_end(struct boot_ui *ui)
+{
+    if (!ui) return;
+    if (ui->BarBuf) {
+        FreePool(ui->BarBuf);
+        ui->BarBuf = NULL;
+    }
+    ui->Active = FALSE;
+}
+
+static VOID boot_ui_read_cb(VOID *ctx, UINT64 done, UINT64 total)
+{
+    boot_ui_set_progress((struct boot_ui *)ctx,
+                         darwin_progress_scale_read(done, total, DARWIN_PROGRESS_READ_END));
+}
+
 static void post_exit_failure(struct mailbox *box, const char *message)
 {
     checkpoint(box, message);
@@ -163,6 +253,8 @@ DarwinLoaderBoot(
     // installed menu reads only the tablet's identity from the entry's volume.
     BOOLEAN embedded = mHandoff->bundle != NULL;
     BOOLEAN usedPrev = FALSE;
+    struct boot_ui ui;
+    boot_ui_begin(&ui, Request->Volume);
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
     BOOLEAN haveSdam = !EFI_ERROR(ErhaiSdamInit(&sdam, &sdamApid));
@@ -192,7 +284,9 @@ TryBundle:
             usedPrev ? DARWIN_PREV_BUNDLE_PATH : Request->KernelPath,
             &allocated,
             &allocatedPages,
-            &identity);
+            &identity,
+            boot_ui_read_cb,
+            &ui);
         if (EFI_ERROR(loadStatus)) {
             checkpoint(box, "ESP bundle unavailable\n");
             status = loadStatus;
@@ -288,6 +382,7 @@ TryBundle:
                 input->data + seg->FileOffset, seg->FileSize);
     }
     checkpoint(box, "DarwinBoot KC loaded\n");
+    boot_ui_set_progress(&ui, DARWIN_PROGRESS_KC_END);
 
     const UINT8 *adt = input->data + input->kernel_bytes;
     CopyMem(tree, adt, input->tree_bytes);
@@ -311,6 +406,7 @@ TryBundle:
     }
     // The fuel gauge the AP reads itself where OPLUS's overlay describes one (its EU boards); ErhaiPower reads it.
     em_u32 gauge = 0;
+    UINT32 progress_start = DARWIN_PROGRESS_UEFI_END;
     const BOOLEAN hasGauge = em_find_i2c_device(mHandoff->fdt, EM_MAX_FDT_SIZE, "oplus,bq27z561-battery", &gauge);
     if (!darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "dram-base",
                                         (const UINT8 *)&memLayout.dram_base, sizeof(memLayout.dram_base)) ||
@@ -324,6 +420,8 @@ TryBundle:
                                         (const UINT8 *)excl_runs, memLayout.excluded_count * sizeof(struct em_run)) ||
         !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-memory-outside",
                                         (const UINT8 *)outside_runs, sizeof(outside_runs)) ||
+        (ui.Active && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "darwinboot-progress-start",
+                                                      (const UINT8 *)&progress_start, sizeof(progress_start))) ||
         (hasGauge && !darwin_adt_set_chosen_property(tree, &tree_bytes, tree_cap, "erhai-battery-gauge",
                                                      (const UINT8 *)&gauge, sizeof(gauge)))) {
         checkpoint(box, "ADT /chosen update failed\n");
@@ -450,6 +548,8 @@ TryBundle:
 
     // XNU takes the watchdog over; the copies above took time since the last feed.
     checkpoint(box, EFI_ERROR(DarwinPingWatchdog()) ? "DarwinBoot final ping failed\n" : "DarwinBoot final ping\n");
+    boot_ui_set_progress(&ui, DARWIN_PROGRESS_UEFI_END);
+    boot_ui_end(&ui);
 
     EFI_MEMORY_DESCRIPTOR *map = NULL;
     UINTN capacity = 0, size, key, stride;
@@ -477,6 +577,7 @@ FailBeforeExit:
         usedPrev = TRUE;
         goto TryBundle;
     }
+    boot_ui_end(&ui);
     return status;
 }
 

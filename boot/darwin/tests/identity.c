@@ -550,11 +550,108 @@ static void test_boot_video_depth(void)
     assert(darwin_boot_video_depth(0x120U, 2U) == ((1ULL << 16) | 0x20ULL));
 }
 
+static void test_boot_progress_and_splash(void)
+{
+    DARWIN_PROGRESS_LAYOUT lay;
+    assert(darwin_progress_compute_layout(3392U, 2400U, 2U, &lay));
+    assert(lay.Scale == 2U && lay.BarW == 468U && lay.BarH == 36U);
+    assert(lay.BarX == 1462U && lay.BarY == 2170U);
+    assert(lay.TrackY == 2182U && lay.TrackH == 12U);
+    assert(darwin_progress_compute_layout(1920U, 1080U, 1U, &lay));
+    assert(lay.Scale == 1U && lay.BarW == 234U && lay.BarH == 18U);
+    assert(lay.BarX == 843U && lay.BarY == 972U);
+    assert(lay.TrackY == 978U && lay.TrackH == 6U);
+    assert(!darwin_progress_compute_layout(200U, 100U, 1U, &lay));
+    assert(!darwin_progress_compute_layout(3392U, 2400U, 2U, NULL));
+
+    assert(darwin_progress_compute_layout(3392U, 2400U, 2U, &lay));
+    UINTN bar_pixels = (UINTN)lay.BarW * (UINTN)lay.TrackH;
+    UINT32 bar[468U * 12U];
+    const UINT32 *mid = bar + (lay.TrackH / 2U) * lay.BarW, *last = bar + (lay.TrackH - 1U) * lay.BarW;
+    UINT32 centre = lay.BarW / 2U;
+    assert(!darwin_progress_render_bar_bgra(&lay, 0U, bar, bar_pixels - 1U));
+    assert(darwin_progress_render_bar_bgra(&lay, 0U, bar, bar_pixels));
+    assert(bar[0] == 0U && bar[lay.BarW - 1U] == 0U && last[0] == 0U && last[lay.BarW - 1U] == 0U);
+    // XNU progressmeter_middle2x: two edge rows, eight of track, two edge rows.
+    for (UINT32 y = 0U; y < lay.TrackH; ++y)
+        assert(bar[y * lay.BarW + centre] == ((y < 2U || y >= 10U) ? 0x003D3D3DU : 0x00262626U));
+    assert(mid[0] == 0x003D3D3DU && mid[2] == 0x00262626U && mid[lay.BarW - 1U] == 0x003D3D3DU);
+    assert(darwin_progress_render_bar_bgra(&lay, DARWIN_PROGRESS_UEFI_END, bar, bar_pixels));
+    UINT32 fill_px = darwin_progress_fill_px(lay.BarW, DARWIN_PROGRESS_UEFI_END);
+    assert(fill_px > 0U && fill_px < lay.BarW);
+    assert(mid[0] == 0x00CCCCCCU && mid[fill_px - 1U] == 0x00CCCCCCU && mid[fill_px] == 0x00262626U);
+    assert(darwin_progress_render_bar_bgra(&lay, DARWIN_PROGRESS_MAX, bar, bar_pixels));
+    assert(mid[0] == 0x00CCCCCCU && mid[lay.BarW - 1U] == 0x00CCCCCCU && bar[centre] == 0x00CCCCCCU);
+    assert(bar[0] == 0U && bar[lay.BarW - 1U] == 0U);
+
+    assert(darwin_progress_fill_px(468U, 0U) == 0U);
+    assert(darwin_progress_fill_px(468U, 512U) == 234U);
+    assert(darwin_progress_fill_px(468U, 1024U) == 468U);
+    assert(darwin_progress_fill_px(468U, 5000U) == 468U);
+
+    assert(darwin_progress_scale_read(0ULL, 100ULL, DARWIN_PROGRESS_READ_END) == 0U);
+    assert(darwin_progress_scale_read(50ULL, 100ULL, DARWIN_PROGRESS_READ_END) == 65U);
+    assert(darwin_progress_scale_read(100ULL, 100ULL, DARWIN_PROGRESS_READ_END) == DARWIN_PROGRESS_READ_END);
+    assert(darwin_progress_scale_read(150ULL, 100ULL, DARWIN_PROGRESS_READ_END) == DARWIN_PROGRESS_READ_END);
+    assert(darwin_progress_scale_read(10ULL, 0ULL, DARWIN_PROGRESS_READ_END) == 0U);
+    assert(darwin_progress_scale_read(1ULL << 40, 1ULL << 41, DARWIN_PROGRESS_READ_END) == 65U);
+    UINT32 prev = 0U;
+    for (UINT64 done = 0ULL; done <= 138ULL * 1024ULL * 1024ULL; done += 1024ULL * 1024ULL) {
+        UINT32 cur = darwin_progress_scale_read(done, 138ULL * 1024ULL * 1024ULL, DARWIN_PROGRESS_READ_END);
+        assert(cur >= prev && cur <= DARWIN_PROGRESS_READ_END);
+        prev = cur;
+    }
+    assert(prev == DARWIN_PROGRESS_READ_END);
+
+    // Valid 4x2 DSPL image: 1 px alpha=0, 2 px alpha=1, 3 px alpha=2, 2 px alpha=3.
+    UINT8 spl[16 + 4];
+    memset(spl, 0, sizeof(spl));
+    memcpy(spl, "DSPL", 4);
+    spl[4] = 1U;
+    spl[6] = 4U;
+    spl[8] = 2U;
+    put_le32(spl + 12U, 4U);
+    spl[16] = (0U << 2) | 0U;
+    spl[17] = (1U << 2) | 1U;
+    spl[18] = (2U << 2) | 2U;
+    spl[19] = (1U << 2) | 3U;
+    DARWIN_SPLASH_INFO info;
+    assert(darwin_splash_parse(spl, sizeof(spl), &info) == NULL);
+    assert(info.Width == 4U && info.Height == 2U && info.RleBytes == 4U);
+    UINT32 bgra[8];
+    assert(darwin_splash_decode_bgra(&info, bgra, 8U));
+    assert(bgra[0] == 0x00000000U && bgra[1] == 0x00555555U && bgra[2] == 0x00555555U);
+    assert(bgra[3] == 0x00AAAAAAU && bgra[4] == 0x00AAAAAAU && bgra[5] == 0x00AAAAAAU);
+    assert(bgra[6] == 0x00FFFFFFU && bgra[7] == 0x00FFFFFFU);
+    assert(!darwin_splash_decode_bgra(&info, bgra, 7U));
+
+    // Reject bad magic, version, reserved, dims, length, overflow, and short RLE.
+    UINT8 bad[sizeof(spl)];
+    memcpy(bad, spl, sizeof(spl)); bad[0] = 'X';
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "magic") == 0);
+    memcpy(bad, spl, sizeof(spl)); bad[4] = 2U;
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "version") == 0);
+    memcpy(bad, spl, sizeof(spl)); bad[10] = 1U;
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "version") == 0);
+    memcpy(bad, spl, sizeof(spl)); bad[6] = 0U;
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "dims") == 0);
+    memcpy(bad, spl, sizeof(spl)); put_le32(bad + 6U, 0x0201U);
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "dims") == 0);
+    memcpy(bad, spl, sizeof(spl)); put_le32(bad + 12U, 5U);
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "length") == 0);
+    memcpy(bad, spl, sizeof(spl)); bad[19] = (2U << 2) | 3U;
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "overflow") == 0);
+    memcpy(bad, spl, sizeof(spl)); bad[19] = (0U << 2) | 3U;
+    assert(strcmp(darwin_splash_parse(bad, sizeof(bad), &info), "short") == 0);
+    assert(strcmp(darwin_splash_parse(spl, 16U, &info), "size") == 0);
+}
+
 int main(int argc, char **argv)
 {
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
     test_boot_video_depth();
+    test_boot_progress_and_splash();
     return 0;
 }
