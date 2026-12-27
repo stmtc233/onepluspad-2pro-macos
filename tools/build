@@ -1067,6 +1067,10 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         # hypervisor's idle states and calls into the secure firmware can hold a CPU longer: 0 is the second that a virtual machine
         # gets (osfmk/arm/model_dep.c DebuggerXCallEnter).
         args += ' ml-timeout-debug-ack=0'
+        # This kernel's pages are 4 KiB and cannot be checked one by one against a signature over 16 KiB ones, so it reads and hashes all
+        # that such a signature covers before the file's first use (bsd/kern/ubc_subr.c cs_native4k_prepare); launchd waits on that for
+        # the dyld cache. Up to six threads for a file, the count its port measured, each reading up to 1 MiB at a time; every block is verified.
+        args += ' cs-native4k-threads=6'
         if rtc:
             args += f' sm8750-rtc=1 sm8750-rtc-sdam-offset={rtc["sdam_offset"]:#x}'
         if reset.get('cause_record'):
