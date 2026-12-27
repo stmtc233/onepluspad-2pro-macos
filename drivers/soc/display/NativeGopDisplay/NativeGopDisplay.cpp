@@ -1022,7 +1022,14 @@ bool NativeGopDisplay::startPanel(IOService *provider)
     PE_parse_boot_argn("-v", &verbose, sizeof(verbose));
     PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
     const bool textConsole = gopcompose::textConsole(fVideo.v_display, verbose != 0, vcText);
-    const gopcompose::StartPlan plan = gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
+    bool bootProgress = false;
+    if (!textConsole) {
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            bootProgress = chosen->getProperty("darwinboot-progress-start") != nullptr;
+            chosen->release();
+        }
+    }
+    const gopcompose::StartPlan plan = gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole, bootProgress);
     if (plan.kind == gopcompose::StartFill::Bars) {
         drawBars();
     } else if (plan.kind != gopcompose::StartFill::Keep) {
@@ -1041,8 +1048,11 @@ bool NativeGopDisplay::startPanel(IOService *provider)
                textConsole ? "; the verbose console's text is drawn over it, around which the colour stays" : "");
         break;
     case gopcompose::StartFill::Keep:
-        GOPLOG("framebuffer left to the boot console's text (%s) until WindowServer's first frame\n",
-               verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
+        if (bootProgress)
+            GOPLOG("framebuffer left to the boot progress display until WindowServer's first frame\n");
+        else
+            GOPLOG("framebuffer left to the boot console's text (%s) until WindowServer's first frame\n",
+                   verbose ? "-v" : vcText ? "vc-text" : "no graphics mode");
         break;
     case gopcompose::StartFill::Black:
         GOPLOG("framebuffer cleared to black\n");

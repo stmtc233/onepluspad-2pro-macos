@@ -2152,16 +2152,17 @@ struct ConsoleModel {
 
 static void testStartFill()
 {
-  // the rule: bars, then an asked-for colour, then a text console kept, else black
+  // the rule: bars, then an asked-for colour, then a text console or boot progress handoff kept, else black
   for (int bars = 0; bars < 2; bars++)
     for (int given = 0; given < 2; given++)
-      for (int text = 0; text < 2; text++) {
-        const StartPlan p = startPlan(bars, given, 0x123456, text);
-        if (bars) CHECK(p.kind == StartFill::Bars);
-        else if (given) CHECK(p.kind == StartFill::Colour && p.pixel == 0xff123456);
-        else if (text) CHECK(p.kind == StartFill::Keep);
-        else CHECK(p.kind == StartFill::Black && p.pixel == kBlack);
-      }
+      for (int text = 0; text < 2; text++)
+        for (int progress = 0; progress < 2; progress++) {
+          const StartPlan p = startPlan(bars, given, 0x123456, text, progress);
+          if (bars) CHECK(p.kind == StartFill::Bars);
+          else if (given) CHECK(p.kind == StartFill::Colour && p.pixel == 0xff123456);
+          else if (text || progress) CHECK(p.kind == StartFill::Keep);
+          else CHECK(p.kind == StartFill::Black && p.pixel == kBlack);
+        }
   CHECK(startPlan(false, true, 0xff203050, false).pixel == 0xff203050);   // the alpha byte is the driver's, whatever was given
   CHECK(startPlan(false, true, 0, true).kind == StartFill::Colour && startPlan(false, true, 0, true).pixel == kBlack);
   // XNU's choice of console (PE_create_console): graphics only with a display mode and neither -v nor vc-text

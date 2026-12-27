@@ -938,18 +938,21 @@ struct Pipeline {
 // old one (vc_paint_char_32); a new character is painted whole. A colour painted under the console therefore stays wherever no glyph
 // pixel changed, and the strokes that scroll away leave black in it at the glyphs' common stem and bar positions: the bluish
 // background with horizontal and vertical lines of 2026-11-12 (the fill 0xff203050 of before). So a text console's framebuffer is
-// left as it is; a graphics boot's (nothing draws on it) is cleared to black. native-gop-display-fill=0xRRGGBB asks for a colour
-// (0x203050, the old one, shows that the mapping reaches the panel; under a text console it leaves those lines), the bars win over it.
+// left as it is. A graphics boot whose DarwinLoader handed off a boot progress meter (/chosen/darwinboot-progress-start) also keeps
+// the framebuffer: DarwinLoader already cleared it to black, and XNU paints only incremental deltas onto the progress bar, so wiping
+// to black here erases the splash and left portion of the bar until WindowServer's first frame. Other graphics boots are cleared to
+// black. native-gop-display-fill=0xRRGGBB asks for a colour (0x203050, the old one, shows that the mapping reaches the panel;
+// under a text console it leaves those lines), the bars win over it.
 enum class StartFill : uint8_t {Keep, Black, Colour, Bars};
 struct StartPlan {
   StartFill kind;
   uint32_t pixel;   // Black, Colour: the panel's 0xAARRGGBB
 };
-inline StartPlan startPlan(bool bars, bool fillGiven, uint32_t fillRgb, bool textConsole)
+inline StartPlan startPlan(bool bars, bool fillGiven, uint32_t fillRgb, bool textConsole, bool bootProgress = false)
 {
   if (bars) return {StartFill::Bars, 0};
   if (fillGiven) return {StartFill::Colour, kBlack | (fillRgb & 0xffffffu)};
-  if (textConsole) return {StartFill::Keep, 0};
+  if (textConsole || bootProgress) return {StartFill::Keep, 0};
   return {StartFill::Black, kBlack};
 }
 // XNU's own choice (PE_create_console, pexpert/arm/pe_init.c of the k27 tree): the graphics console only when the boot framebuffer
