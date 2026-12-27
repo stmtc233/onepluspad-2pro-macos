@@ -862,7 +862,7 @@ class TabletInstaller(main.Installer):
             downloads=self.downloads(), progress=self.transferred, model=self.model['name'], prebuilt_source=assets())
         print('Assembly: ' + json.dumps(result['stats']), flush=True)
         self.beside = result['layout'], place['disk']
-        return dict(result['files'], **{role: result['esp'] / rel for role, rel, _ in main.ESP_FILES
+        return dict(result['files'], **{role: result['esp'] / rel for role, rel, _ in (*main.OPTIONAL_ESP_FILES, *main.ESP_FILES)
                                         if (result['esp'] / rel).is_file()})
 
     def read_macos(self, blocks):

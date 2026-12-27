@@ -126,6 +126,8 @@ ESP_FILES = (('payload', 'EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/BOOT.PREV.BIN'), ('v
              ('uni_xnu_efi', 'EFI/UniXNU/UniXNU.efi', 'EFI/UniXNU/UniXNU.prev.efi'),
              ('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None),
              *((role, f'{SCAN}/{name}', None) for role, name in SCAN_FILES.items()))
+# Replaced the same way where a bundle has them, before ESP_FILES, whose disk.json stays the last.
+OPTIONAL_ESP_FILES = (('splash', 'EFI/DARWIN/SPLASH.BIN', None),)
 # An update that replaced the system and then could not write boot_a keeps the ESP files that go with the new system.
 REPLACED_ROLLBACK = ('was restored; the system was replaced, so the ESP keeps this bundle\'s BOOT.BIN, which goes with it. To go '
                      'back, run update with the previous installation bundle and the tools/install of its version: it puts that '
@@ -366,7 +368,9 @@ class Installer:
         need(manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
         names = update_files(manifest['layout'])
         files = manifest.get('files')
-        need(isinstance(files, dict) and files.keys() == names.keys(), 'Unexpected update bundle roles')
+        need(isinstance(files, dict), 'Unexpected update bundle roles')
+        names.update((role, PurePosixPath(rel).name) for role, rel, _ in OPTIONAL_ESP_FILES if role in files)
+        need(files.keys() == names.keys(), 'Unexpected update bundle roles')
         for role, name in names.items():
             entry = files[role]
             need(isinstance(entry, dict) and entry.get('name') == name, f'Expected {name} for {role}')
@@ -862,7 +866,7 @@ class Installer:
             self.channel.upload(local, staged)
             need(self.channel.run('sha256sum ' + staged).split()[0] == digest(local), f'{target} transfer mismatch')
         with self.mounted_esp(esp, write=True):
-            self.channel.run('rm -f ' + ' '.join(f'/run/esp/{rel}.NEW' for _, rel, _ in ESP_FILES))
+            self.channel.run('rm -f ' + ' '.join(f'/run/esp/{rel}.NEW' for _, rel, _ in (*OPTIONAL_ESP_FILES, *ESP_FILES)))
             for local, target in files:
                 path = '/run/esp/' + target
                 self.channel.run(f'mkdir -p {quote(str(PurePosixPath(path).parent))} && '
@@ -898,7 +902,7 @@ class Installer:
             staged, named = (system_disk.system_volumes(read(rel)) for rel in (disk + '.NEW', disk))
             if not staged or staged != system.system(system.installed) or staged == named:
                 return [], None
-            files = [rel for _, rel, _ in ESP_FILES if self.esp_has(rel + '.NEW')]
+            files = [rel for _, rel, _ in (*OPTIONAL_ESP_FILES, *ESP_FILES) if self.esp_has(rel + '.NEW')]
             version = 'EFI/DARWIN/VERSION'
             return files, read(version + '.NEW' if version in files else version)
 
@@ -1152,7 +1156,7 @@ class Installer:
         else:
             print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the System and Preboot volumes are not written', flush=True)
         managed = [(role, rel, None if replace and role == 'payload' else previous)
-                   for role, rel, previous in ESP_FILES if role in self.manifest['files']]
+                   for role, rel, previous in (*OPTIONAL_ESP_FILES, *ESP_FILES) if role in self.manifest['files']]
 
         backup = self.work / 'update-backup' / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
         self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle; '

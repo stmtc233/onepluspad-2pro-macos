@@ -484,7 +484,16 @@ def boot_a(output, boot, out):
     return {'uefi_esp': out / 'uefi-esp.img', 'stage0': out / 'stage0.bin'}
 
 
-def esp_tree(esp, layout_name, output, payload, version, scan):
+def boot_splash(tools, container, work):
+    """The logo of CONTAINER's System volume for the boot screen, in WORK. It is optional: a failure is only reported."""
+    try:
+        return runpy.run_path(str(REPO / 'tools/boot-splash.py'))['extract_splash_from_system_disk'](
+            tools, container, work, work / 'SPLASH.BIN')
+    except Exception as exc:
+        print(f'boot splash skipped: {exc}', flush=True)
+
+
+def esp_tree(esp, layout_name, output, payload, version, scan, splash=None):
     """The files the ESP holds (tools/installer-pack esp.fat), and SCAN {name: path} under EFI/DARWIN/scan."""
     menu = runpy.run_path(str(REPO / 'boot/menu/config.py'))
     systems = menu['LAYOUTS'][layout_name]
@@ -492,6 +501,8 @@ def esp_tree(esp, layout_name, output, payload, version, scan):
         (esp / directory).mkdir(parents=True, exist_ok=True)
     shutil.copyfile(payload, esp / 'EFI/DARWIN/BOOT.BIN')
     (esp / 'EFI/DARWIN/VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
+    if splash is not None and Path(splash).is_file():
+        shutil.copyfile(splash, esp / 'EFI/DARWIN/SPLASH.BIN')
     (esp / 'EFI/UniXNU/unixnu.toml').write_text(menu['generate_unixnu_toml'](systems), encoding='utf-8')
     for name in ('UniXNU.efi', *(('Ext4Dxe.efi',) if 'linux' in systems else ())):
         shutil.copyfile(output / name, esp / 'EFI/UniXNU' / name)
@@ -593,6 +604,7 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     recipe_data = tomllib.loads(profile.read_text())
     recipe_data['base'] = profile.parent
     layout_record = build_volumes.system(tools, Path(disk), size, images.get, recipe_data, False, tmp=work, grown=grown)
+    splash = boot_splash(tools, (Path(disk), layout_record['main']['offset'], grown or layout_record['main']['size']), work)
     steps.add(stage)
     anchor = work / 'disk.json'
     anchor.write_text(json.dumps(layout_record, indent=2) + '\n')
@@ -621,7 +633,7 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     record = macos_release.version_record(version, roots, logical, project.read_bytes())
     scan = {'root-inventory.json': work / 'root-inventory.json', 'apple.trustcache': work / 'apple.trustcache',
             'disk.json': anchor, 'recipe.toml': desktop['region_recipe'](profile, work / 'region.toml')}
-    esp_tree(out / 'esp', layout, output, payload, record, scan)
+    esp_tree(out / 'esp', layout, output, payload, record, scan, splash=splash)
     files = boot_a(output, boot, out)
     stats['assemble_s'] = round(time.monotonic() - assembling)
     return layout_record, out / 'esp', files, record, steps

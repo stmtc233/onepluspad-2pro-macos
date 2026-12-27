@@ -118,7 +118,7 @@ Partitions:
 
 | Partition | Type | Content |
 | --- | --- | --- |
-| `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, the tablet's identity, the sensor calibration pack, `EFI/DARWIN/scan/` (the trust cache scan, for updates on the tablet), and the boot menu with its configuration under `EFI/UniXNU/`; when installed on the tablet, also `EFI/erhai-installer/` (the installation environment, the backup, the resume state and the log) |
+| `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, the boot logo `SPLASH.BIN` (optional), the tablet's identity, the sensor calibration pack, `EFI/DARWIN/scan/` (the trust cache scan, for updates on the tablet), and the boot menu with its configuration under `EFI/UniXNU/`; when installed on the tablet, also `EFI/erhai-installer/` (the installation environment, the backup, the resume state and the log) |
 | `macos_nvram` | A fixed project-defined type GUID, 8 MiB | The first 8 KiB hold the boot guard counters, the rest is reserved for NVRAM; zeroed at installation |
 | `macos` | Apple APFS type, at least 64 GiB | The system disk's store |
 

@@ -887,12 +887,12 @@ python3 tools/installer-pack \
   --layout linux-macos --version "$(cat VERSION)" --output /path/to/bundle
 ```
 
-`--esp-files` must contain `EFI/UniXNU/UniXNU.efi` (and `Ext4Dxe.efi` for layouts with Linux). The size of `disk.img` and of the empty seed in `BOOT.BIN` must both equal the system disk size of the layout, which the packer checks; the capacity options are those of `tools/build`. The bundle holds:
+`--esp-files` must contain `EFI/UniXNU/UniXNU.efi` (and `Ext4Dxe.efi` for layouts with Linux). The boot screen's logo, `EFI/DARWIN/SPLASH.BIN`, is optional: `tools/build bundle` extracts it from the system disk; to pack by hand, make it on a Mac with `python3 tools/boot-splash.py --output /path/to/esp-files/EFI/DARWIN/SPLASH.BIN`. Without it only the progress bar shows. The logo is Apple's: do not commit or publish it. The size of `disk.img` and of the empty seed in `BOOT.BIN` must both equal the system disk size of the layout, which the packer checks; the capacity options are those of `tools/build`. The bundle holds:
 
 - `disk.sparse`: an Android sparse image covering the whole `macos` partition, with the header block zeroed, the bitmap and every page that holds data;
 - `disk-header.sparse`: only the header block, which the installer flashes last;
 - `esp.fat`: a 1 GiB FAT ESP, adjusted to its actual position and converted to sparse at installation;
-- `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` (and `Ext4Dxe.efi` with Linux), `installer.img`;
+- `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` (and `Ext4Dxe.efi` with Linux), `installer.img`, and `SPLASH.BIN` when there is a boot logo;
 - `disk.json`, `root-inventory.json`, `apple.trustcache`, `recipe.toml`: the scan of this system and the recipe's region, written to `EFI/DARWIN/scan/` on the ESP, from which the tablet's "Update" makes a new `BOOT.BIN`;
 - `install.json`: format version 2, with each file's size and SHA-256.
 

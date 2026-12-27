@@ -5,6 +5,7 @@ import importlib.util
 import io
 from pathlib import Path
 import re
+import runpy
 import struct
 import sys
 import tarfile
@@ -168,6 +169,35 @@ class TestBootSplash(unittest.TestCase):
         with self.assertRaises(ValueError):
             boot_splash.extract_from_assets_car_bytes(b"NOTABOM" + b"\x00" * 64)
 
+    def test_optional_splash_staging_contract(self):
+        menu = runpy.run_path(str(ROOT / "boot/menu/config.py"))
+        layout_name = next(iter(menu["LAYOUTS"]))
+        tablet = runpy.run_path(str(ROOT / "tools/build-support/tablet.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            out_dir = t / "out"
+            out_dir.mkdir()
+            (out_dir / "UniXNU.efi").write_bytes(b"efi")
+            (out_dir / "Ext4Dxe.efi").write_bytes(b"ext4")
+            payload = t / "BOOT.BIN"
+            payload.write_bytes(b"boot")
+            splash = t / "SPLASH.BIN"
+            splash.write_bytes(boot_splash.encode_dspl(2, 2, bytes([0, 1, 2, 3])))
+            scan_src = t / "disk.json"
+            scan_src.write_text("{}\n", encoding="utf-8")
+
+            esp_with = t / "esp-with"
+            tablet["esp_tree"](esp_with, layout_name, out_dir, payload, {"version": "test"}, {"disk.json": scan_src},
+                               splash=splash)
+            self.assertEqual((esp_with / "EFI/DARWIN/SPLASH.BIN").read_bytes(), splash.read_bytes())
+
+            esp_without = t / "esp-without"
+            tablet["esp_tree"](esp_without, layout_name, out_dir, payload, {"version": "test"}, {"disk.json": scan_src})
+            self.assertFalse((esp_without / "EFI/DARWIN/SPLASH.BIN").exists())
+
+        installer_build = runpy.run_path(str(ROOT / "tools/installer-build"))
+        self.assertIn("tools/boot-splash.py", installer_build["SOURCES"])
+
     def test_extract_from_system_volume(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(apfs_vm, "volume_job", volume_job):
             work = Path(tmp)
@@ -181,6 +211,33 @@ class TestBootSplash(unittest.TestCase):
             with self.assertRaises(KeyError):
                 boot_splash.extract_splash_from_system_disk(None, ("disk.img", 4096, 8192), Path(tmp), Path(tmp) / "SPLASH.BIN")
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_the_build_and_the_tablet_extract_the_splash(self):
+        run_path = runpy.run_path
+        build = run_path(str(ROOT / "tools/build"))
+        tablet = run_path(str(ROOT / "tools/build-support/tablet.py"))
+        guest = mock.Mock(return_value={})
+
+        def fake_run_path(path, *args, **kwargs):
+            return {"guest_environment": guest} if path.endswith("volumes.py") else run_path(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(apfs_vm, "volume_job", volume_job), \
+                mock.patch.object(apfs_vm, "Tools"), mock.patch.object(runpy, "run_path", fake_run_path):
+            work = Path(tmp)
+            splash = tablet["boot_splash"](None, ("disk.img", 4096, 8192), work)
+            self.assertEqual(boot_splash.decode_dspl(splash.read_bytes()), (2, 2, bytes([0, 1, 2, 3])))
+
+            (work / "disk.json").write_text('{"main": {"offset": 4096, "size": 8192}}')
+            staged = work / "esp/EFI/DARWIN/SPLASH.BIN"
+            splash.write_bytes(b"the logo of an earlier system disk")
+            build["_boot_splash"](None, work, "disk.img", {}, staged)
+            self.assertEqual(boot_splash.decode_dspl(staged.read_bytes()), (2, 2, bytes([0, 1, 2, 3])))
+
+            staged.unlink()
+            guest.side_effect = SystemExit("no guest package")
+            build["_boot_splash"](None, work, "disk.img", {}, staged)
+            self.assertFalse(staged.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

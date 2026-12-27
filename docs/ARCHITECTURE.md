@@ -118,7 +118,7 @@ macOS 要一块像 Mac 内置磁盘那样的系统盘。`image/system_disk.py` �
 
 | 分区 | 类型 | 内容 |
 | --- | --- | --- |
-| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`、本机身份、传感器校准包，`EFI/DARWIN/scan/`（信任缓存扫描结果，平板更新用），`EFI/UniXNU/` 下的启动菜单和配置；平板安装时还有 `EFI/erhai-installer/`（安装环境、备份、续跑状态和日志） |
+| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`、启动图标 `SPLASH.BIN`（可选）、本机身份、传感器校准包，`EFI/DARWIN/scan/`（信任缓存扫描结果，平板更新用），`EFI/UniXNU/` 下的启动菜单和配置；平板安装时还有 `EFI/erhai-installer/`（安装环境、备份、续跑状态和日志） |
 | `macos_nvram` | 本项目自定的固定类型 GUID，8 MiB | 开头 8 KiB 是启动守卫计数，其余预留给 NVRAM；安装时清零 |
 | `macos` | Apple APFS 类型，至少 64 GiB | 系统盘的存储 |
 

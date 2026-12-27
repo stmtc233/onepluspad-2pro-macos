@@ -2074,6 +2074,10 @@ paths = [
   "boot/darwin/DarwinBundle.h",
   "image/apfs_vm.py",
   "image/build_volumes.py",
+  "tools/build",
+  "tools/build-support/tablet.py",
+  "tools/installer-build",
+  "boot/menu/config.py",
 ]
 run = "python3 -m unittest tests/tools/test_boot_splash.py"
 

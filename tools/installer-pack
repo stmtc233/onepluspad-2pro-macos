@@ -119,6 +119,9 @@ def main():
     add('uni_xnu_efi', args.esp_files / 'EFI/UniXNU/UniXNU.efi')
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
         add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi')
+    splash = args.esp_files / 'EFI/DARWIN/SPLASH.BIN'
+    if splash.is_file():
+        add('splash', splash)
     store_bytes = macos_bytes(args.layout, **sizes)
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
     records = inventory(args.disk)

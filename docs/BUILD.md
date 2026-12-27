@@ -887,12 +887,12 @@ python3 tools/installer-pack \
   --layout linux-macos --version "$(cat VERSION)" --output /path/to/bundle
 ```
 
-`--esp-files` 要包含 `EFI/UniXNU/UniXNU.efi`（含 Linux 的布局还有 `Ext4Dxe.efi`）。`disk.img` 的大小和 `BOOT.BIN` 里空种子的大小都必须等于这个布局的系统盘大小，打包器逐项核对；容量参数和 `tools/build` 相同。安装包里有：
+`--esp-files` 要包含 `EFI/UniXNU/UniXNU.efi`（含 Linux 的布局还有 `Ext4Dxe.efi`）。启动画面的图标 `EFI/DARWIN/SPLASH.BIN` 可选：`tools/build bundle` 从系统盘提取；单独打包时可在 Mac 上用 `python3 tools/boot-splash.py --output /path/to/esp-files/EFI/DARWIN/SPLASH.BIN` 生成，没有它就只显示进度条。图标属于 Apple，不要提交或发布。`disk.img` 的大小和 `BOOT.BIN` 里空种子的大小都必须等于这个布局的系统盘大小，打包器逐项核对；容量参数和 `tools/build` 相同。安装包里有：
 
 - `disk.sparse`：覆盖整个 `macos` 分区的 Android sparse 镜像，头块清零，含位图和每个有数据的页；
 - `disk-header.sparse`：只写头块，安装器最后刷它；
 - `esp.fat`：1 GiB 的 FAT ESP，安装时按实际位置修正后转成 sparse；
-- `BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（含 Linux 时还有 `Ext4Dxe.efi`）、`installer.img`；
+- `BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（含 Linux 时还有 `Ext4Dxe.efi`）、`installer.img`，有启动图标时还有 `SPLASH.BIN`；
 - `disk.json`、`root-inventory.json`、`apple.trustcache`、`recipe.toml`：这套系统的扫描结果和配方里的地区，写到 ESP 的 `EFI/DARWIN/scan/`，平板上的“更新”据此重新生成 `BOOT.BIN`；
 - `install.json`：格式版本 2，记录每个文件的大小和 SHA-256。
 

@@ -2410,6 +2410,37 @@ class Acceptance(unittest.TestCase):
             path.write_text(re.sub(old, new, path.read_text()))
         return board
 
+    def test_a_packed_update_bundle_with_a_splash_is_accepted(self):
+        source, volumes, out = self.root / 'pack-update', self.root / 'desktop-update/volumes', self.root / 'packed-update'
+        (source / 'esp/EFI/UniXNU').mkdir(parents=True)
+        (source / 'esp/EFI/DARWIN').mkdir()
+        volumes.mkdir(parents=True)
+        (source / 'esp/EFI/UniXNU/UniXNU.efi').write_bytes(b'unixnu-efi-binary')
+        (source / 'esp/EFI/DARWIN/SPLASH.BIN').write_bytes(b'splash')
+        for name, data in (('stage0.bin', self.stage0_bytes), ('uefi-esp.img', self.uefi_esp_bytes),
+                           ('installer.img', self.installer_bytes)):
+            (source / name).write_bytes(data)
+        disk = volumes / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(disk_capacity_mib('macos') * 1024 ** 2)
+        seed = struct.pack('<8sIIQQ', b'DBRDISK1', 1, 4096, disk.stat().st_size, 0)
+        (source / 'BOOT.BIN').write_bytes(struct.pack('<4I1024s', 0, 0, len(seed), 0, b'') + seed)
+        (volumes / 'disk.json').write_text('{}')
+        (volumes / 'root-inventory.json').write_text(json.dumps(dict(root_stat=root_inputs.disk_stat(disk), records=[])))
+        (volumes / 'apple.trustcache').write_bytes(b'apple')
+        (volumes.parent / 'desktop.toml').write_text('[settings]\nlocale = "ja_JP"\n')
+        subprocess.run([
+            sys.executable, str(REPO / 'tools/installer-pack'), '--update-only', '--output', str(out), '--layout', 'macos',
+            '--version', '0.4.0-test', '--disk', str(disk), '--payload', str(source / 'BOOT.BIN'),
+            '--esp-files', str(source / 'esp'), '--stage0', str(source / 'stage0.bin'),
+            '--uefi-esp', str(source / 'uefi-esp.img'), '--installer-image', str(source / 'installer.img'),
+        ], check=True, capture_output=True, text=True)
+        app = self.app(action='update', bundle=out)
+        self.assertEqual(app.file('splash').read_bytes(), b'splash')
+        (out / 'SPLASH.BIN').write_bytes(b'broken')
+        with self.assertRaisesRegex(ValueError, 'splash digest differs'):
+            self.app(action='update', bundle=out)
+
     def test_installer_pack_native_stages_esp_for_macos_and_linux_layouts(self):
         pack_dir = self.root / 'pack-src'
         (pack_dir / 'esp-files/EFI/UniXNU').mkdir(parents=True)
@@ -2431,6 +2462,8 @@ class Acceptance(unittest.TestCase):
             shutil.copyfile(pack_dir / 'esp-files/EFI/UniXNU/UniXNU.efi', esp_dir / 'EFI/UniXNU/UniXNU.efi')
             if 'linux' in LAYOUT_SYSTEMS[layout]:
                 shutil.copyfile(pack_dir / 'esp-files/EFI/UniXNU/Ext4Dxe.efi', esp_dir / 'EFI/UniXNU/Ext4Dxe.efi')
+                (esp_dir / 'EFI/DARWIN').mkdir()
+                (esp_dir / 'EFI/DARWIN/SPLASH.BIN').write_bytes(b'splash')
             volumes = self.root / f'desktop-{layout}/volumes'
             volumes.mkdir(parents=True)
             disk = volumes / 'disk.img'
@@ -2478,6 +2511,9 @@ class Acceptance(unittest.TestCase):
             self.assertIn('UniXNU.efi', listing)
             self.assertIn('unixnu.toml', listing)
             self.assertEqual('Ext4Dxe.efi' in listing, 'linux' in LAYOUT_SYSTEMS[layout])
+            self.assertEqual('splash' in manifest['files'], 'linux' in LAYOUT_SYSTEMS[layout])
+            listing = subprocess.check_output(['mdir', '-b', '-i', str(out_dir / 'esp.fat'), '::/EFI/DARWIN'], text=True)
+            self.assertEqual('SPLASH.BIN' in listing, 'linux' in LAYOUT_SYSTEMS[layout])
             # The scan of this system goes on the ESP: no stat of the build's disk in it, and of the recipe the region only.
             for name, data in [('disk.json', '{}'), ('root-inventory.json', '{"records": []}\n'), ('apple.trustcache', 'apple'),
                                ('recipe.toml', '[settings]\nlocale = "ja_JP"\n')]:
@@ -2874,6 +2910,18 @@ class Acceptance(unittest.TestCase):
         managed['/run/esp/EFI/DARWIN/VERSION'] = again.file('version').read_bytes()
         self.assertEqual({path: files[path] for path in managed}, managed)
         self.assertFalse([path for path in files if path.endswith('.NEW')])
+
+    def test_an_update_names_the_splash_before_the_disk_record(self):
+        # staged_files() takes the disk.json in place for the end of an update: a cut after it would leave the splash staged.
+        (self.bundle / 'splash').write_bytes(b'new-splash')
+        self.manifest['files']['splash'] = dict(name='splash', bytes=10, sha256=sha(b'new-splash'))
+        (self.bundle / 'install.json').write_text(json.dumps(self.manifest))
+        app = self.app(action='update', apply=True)
+        self.run_app(app)
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/SPLASH.BIN'], b'new-splash')
+        named = [c.split()[1] for c in app.channel.commands if c.startswith('mv ') and '.NEW ' in c and
+                 ('SPLASH.BIN' in c or '/scan/disk.json' in c)]
+        self.assertEqual(named, ['/run/esp/EFI/DARWIN/SPLASH.BIN.NEW', f'/run/esp/{main.SCAN}/disk.json.NEW'])
 
     def test_a_bundle_takes_the_inventory_of_its_own_disk(self):
         inventory = runpy.run_path(str(REPO / 'tools/installer-pack'))['inventory']

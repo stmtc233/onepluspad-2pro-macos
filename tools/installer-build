@@ -24,7 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 # The P sources the environment runs, at their repository paths under /opt/erhai/src.
 SOURCES = ('VERSION', 'NOTICE', 'LICENSE', 'LICENSES', 'pins', 'boards', 'boot/menu', 'boot/adt', 'image', 'tools/build',
            'tools/board.py', 'tools/build-support', 'tools/installer', 'tools/boot-hook.py', 'tools/project_identity.py',
-           'tools/erhai-memory.py', 'tools/fetch-inputs.py', 'tools/apple_aea.py', 'tools/boot-build-kc.py',
+           'tools/boot-splash.py', 'tools/erhai-memory.py', 'tools/fetch-inputs.py', 'tools/apple_aea.py', 'tools/boot-build-kc.py',
            'tools/boot-build-diagnostics.py', 'firmware/vendor/erhai', 'kernel/config/desktop-kc-keep.txt',
            'userland/firmware-loader/org.unixnu.adreno-firmware.plist', 'drivers/soc/sensors/make-erhai-sensor-pack.py',
            'drivers/board/erhai/gpu/StockFirmware.h', 'drivers/soc/usb/host/tooling/k27')

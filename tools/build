@@ -1346,6 +1346,30 @@ def disk_capacity(layout, model, disk_sectors=None, android_gib=None, linux_gib=
         layout, model=model, disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
+def _boot_splash(inputs, volumes, disk, env, destination):
+    """Write the logo of disk.img's System volume to DESTINATION. It is optional: a failure is only reported."""
+    try:
+        layout_record = json.loads((volumes / 'disk.json').read_text())
+        volumes_mod = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))
+        prev_env = dict(os.environ)
+        try:
+            os.environ.update(env)
+            os.environ.update(volumes_mod['guest_environment'](volumes, inputs))
+            image_dir = str(REPO / 'image')
+            if image_dir not in sys.path:
+                sys.path.insert(0, image_dir)
+            import apfs_vm
+            container = (disk, layout_record['main']['offset'], layout_record['main']['size'])
+            runpy.run_path(str(REPO / 'tools/boot-splash.py'))['extract_splash_from_system_disk'](
+                apfs_vm.Tools(volumes), container, volumes, destination)
+        finally:
+            os.environ.clear()
+            os.environ.update(prev_env)
+    # stage_file() reports a guest package it cannot get with sys.exit.
+    except (Exception, SystemExit) as exc:
+        print(f'Note: boot splash skipped ({exc})', file=sys.stderr, flush=True)
+
+
 def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, development=False,
            model=None, disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False,
            update_only=False, prebuilt=None, installer_image=None):
@@ -1428,6 +1452,9 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
         efi_names = ('UniXNU.efi', 'Ext4Dxe.efi') if has_linux else ('UniXNU.efi',)
         for name in efi_names:
             shutil.copyfile(output / name, esp_stage / 'EFI/UniXNU' / name)
+        splash = esp_stage / 'EFI/DARWIN/SPLASH.BIN'
+        if not splash.is_file():
+            _boot_splash(inputs, volumes, disk, child_env, splash)
     title = 'Update bundle (skip disk.sparse, disk-header.sparse, esp.fat and unixnu.toml)' if update_only else 'Install bundle'
     step(title, python, REPO / 'tools/installer-pack', *(['--update-only'] if update_only else []),
          '--installer-image', installer_image, '--disk', disk, '--payload', payload,
