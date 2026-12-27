@@ -2067,6 +2067,17 @@ paths = [
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
 
 [[test]]
+name = "boot-splash"
+paths = [
+  "tools/boot-splash.py",
+  "tests/tools/test_boot_splash.py",
+  "boot/darwin/DarwinBundle.h",
+  "image/apfs_vm.py",
+  "image/build_volumes.py",
+]
+run = "python3 -m unittest tests/tools/test_boot_splash.py"
+
+[[test]]
 name = "hid-sensor-service"
 paths = ["drivers/common/hid/", "drivers/soc/power/ErhaiPowerHid.h", "drivers/soc/thermal/Sm8750ThermalHid.h"]
 run = '''
