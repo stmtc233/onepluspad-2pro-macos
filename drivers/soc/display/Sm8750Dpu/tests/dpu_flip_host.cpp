@@ -1220,6 +1220,17 @@ static void testVblankOffDelay()
     if (r.dpu.writes[i].first == avr1) ended = i;
   }
   CHECK(flushed && flushed < ended);
+
+  // Input ends the still picture before any flip, at the next frame's start and not before.
+  r.hw.advance(6 * 8333);
+  CHECK(!r.f.vblank.enabled && r.dpu.regs[avr1] == 1);
+  CHECK(r.f.expect() && r.f.vblank.enabled);     // the caller turns the interrupt on
+  CHECK(r.dpu.regs[avr1] == 1 && r.f.leaving);   // the long frame is not cut short
+  CHECK(!r.f.frameStarted() && !r.dpu.regs[avr1] && !r.dpu.regs[avr2]);
+  CHECK(!r.f.expect());                          // on already, and the frames count anew
+  uint32_t frames = 1;
+  while (!r.f.frameStarted() && frames < 1000) ++frames;
+  CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.

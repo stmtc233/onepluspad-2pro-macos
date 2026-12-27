@@ -533,6 +533,14 @@ class Flipper {
     if (on && stretches && !steady) stretch(true);
     else leaving = stretched;
   }
+  // Something is about to change the picture, input for one: the long frame under way is the last. Under the interrupt's lock. True: the
+  // interrupt is to go on.
+  bool expect()
+  {
+    const bool turnOn = vblank.activity(kSm8750DpuVsyncOffFrames);
+    still(false);
+    return turnOn;
+  }
   // The vsync interrupt, under its lock. True: nothing goes on and it can go off.
   bool frameStarted()
   {

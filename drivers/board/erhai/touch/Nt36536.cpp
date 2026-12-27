@@ -49,6 +49,7 @@ using namespace sm8750touch;
 #define PEN_IN_USE "ErhaiPenInUse"
 extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
+extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
 
 static_assert(erhai::height == sm8750touchboard::panel_width && erhai::width == sm8750touchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -314,7 +315,7 @@ class ErhaiTouchHID : public IOService {
         penRange.frame(nowMs());
         __atomic_add_fetch(&penFrames,1u,__ATOMIC_RELAXED);
         if(!pen)return;
-        sm8750_cpu_input_boost();sm8750_gpu_input_boost();
+        sm8750_cpu_input_boost();sm8750_gpu_input_boost();sm8750_display_input();
         penTracker.frame(erhaitouch::stylus::mapPen(sensor,penAngle),penRange.lastMs,pen->doubleClickMs(),
                          [this](const erhaitouch::stylus::PenEvent &e){pen->post(e);});
     }
@@ -550,7 +551,7 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         if (screen.hold(outCount)) publishNativeProps();
         return;
     }
-    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
     if (screen.update(nc, outCount, height, width)) publishNativeProps();
 }
 

@@ -1002,10 +1002,18 @@ IOReturn steadyFunction(bool on)
   gHw.withIntrLock([&] {
     gFlipper.steady = on;
     if (!irqLive || !panelServing()) return;
-    if (gFlipper.vblank.activity(kSm8750DpuVsyncOffFrames)) storeVsync<flip::PanelOutput>(gFlipper, true);
-    gFlipper.still(false);
+    if (gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
   });
   return kIOReturnSuccess;
+}
+
+extern "C" void sm8750_display_input(void)
+{
+  if (!ensureIntrLock()) return;
+  const bool irqLive = gHw.irqLive();
+  gHw.withIntrLock([&] {
+    if (irqLive && panelServing() && gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
+  });
 }
 
 namespace {
