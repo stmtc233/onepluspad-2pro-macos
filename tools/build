@@ -850,6 +850,7 @@ def firmware_version(esp):
         'input': board_cfg['input'],
         'boot': board_cfg.get('boot', {}),
         'touch': [board_cfg.get('touch'), board_cfg['display']['panel']['active']],
+        'display_scale': board_cfg['adt']['chosen']['u32']['display-scale'],
         'product_name': board_cfg['adt']['product']['string']['product-name'],
         'esp_name': layout['ESP_NAME'],
         'linux_rootfs_name': layout.get('LINUX_ROOTFS_NAME') if esp else None,

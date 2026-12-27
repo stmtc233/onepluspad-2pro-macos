@@ -1050,6 +1050,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
         self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
 
+        board_file.write_text(orig_board.replace('display-scale = 2', 'display-scale = 1'))
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
+
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)
         self.assertEqual(util_mod['version'](), u0)
