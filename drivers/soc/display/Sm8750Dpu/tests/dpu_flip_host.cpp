@@ -962,7 +962,7 @@ static void testCompressed()
     const uint64_t b = kMdp + kPipes[i].base;
     const auto is = [&](uint32_t off, uint32_t v) { return r.dpu.rd(b + off) == v; };
     CHECK(is(kSrc0Addr, slot + 0x26000) && is(kSrc2Addr, slot) && is(kYStride0, 13568) && is(kYStride1, 256));
-    CHECK(is(kSrcFormat, 0x800236ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
+    CHECK(is(kSrcFormat, 0x800276ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0x40000000u) && is(0xa04, 0));
     CHECK(is(kFetchConfig, 0x000c0087) && is(kCdpCntl, 0xf) && is(kCreqLut0, 0x44556677) && is(kCreqLut1, 0x00112233));
     CHECK(is(kSrcXy, i * (kPanelWidth / 4)));
   }
@@ -971,7 +971,7 @@ static void testCompressed()
   q = req(&rows);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   const auto plain = [&](unsigned i) {
-    for (const uint32_t off : {kUnpack, kOpMode, kUbwcStatic, kFetchConfig, kCdpCntl, kCreqLut0, kCreqLut1, kSrc2Addr, kYStride1}) {
+    for (const uint32_t off : {kUnpack, kOpMode, kUbwcStatic, kFetchConfig, kCdpCntl, kCreqLut0, kCreqLut1, kSrc2Addr, kYStride1, 0xa04u}) {
       const uint64_t at = kMdp + kPipes[i].base + off;
       const auto was = boot.find(at);
       if (r.dpu.rd(at) != (was == boot.end() ? 0 : was->second)) return false;
@@ -993,8 +993,15 @@ static void testCompressed()
   q.flagsBytes = 147456;
   CHECK(r.f.request(q) == kSm8750DpuFlipShown);
   CHECK((r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == (scale::kPixelExtension | 1));
+  // The scaler too is told how deep the colours are, also when only the layout changes.
+  CHECK(r.dpu.rd(pipe + 0xa04) == 0x80020001u);
+  const Sm8750DpuFlipRequest deep = q;
+  q.flagsBytes = q.flagsRowBytes = 0;
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.rd(pipe + 0xa04) == 0x80024001u);
+  q = deep;
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.rd(pipe + 0xa04) == 0x80020001u);
   q = compressed();
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && (r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == 1);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && (r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == 1 && r.dpu.rd(pipe + 0xa04) == 0);
   // After a sleep that lost every word.
   r.dpu.regs = boot;
   r.f.invalidateCleanEpochs();

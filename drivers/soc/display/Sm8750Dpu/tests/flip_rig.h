@@ -159,6 +159,7 @@ static void bootState(DpuModel &d, int variant = 0)
       set(b + kSrcFormat, 0x000237ff);
       set(b + kUnpack, 0x03020001);
       set(b + kUbwcStatic, 0xc0000101u);
+      set(b + 0xa04, 1u << 14);   // the scaler is off, eight bits a colour
       set(b + kFetchConfig, 0x00000087u);
       set(b + kQosCtrl, 0x00000001u);
       set(kMdp + kLmBase + kLmStride * v + lmStage(0) + kLmFgSrcSel, 0xc040u | v);

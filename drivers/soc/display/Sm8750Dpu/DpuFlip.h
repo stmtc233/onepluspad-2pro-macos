@@ -626,17 +626,17 @@ class Flipper {
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
-      if (scaleReady && scaleChanged) {
+      if (scaleReady && (scaleChanged || layoutChanged)) {   // the scaler knows how deep the colours are
         if (isScaled(t)) {
           const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
-                                              t.sourceX, t.sourceY);
+                                              t.sourceX, t.sourceY, compressed);
           // Read back what the scaler holds, so a log shows whether the table and filter landed.
           if (i == 0 && row < scale::kSepLuts)
             hw.note("QSEED %ux%u: table %u, op mode %08x, LUT ctrl %08x, LUT words 0/16/32 %08x %08x %08x", t.sourceWidth,
                     t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
                     hw.rd(b + 0xb40), hw.rd(b + 0xb80));
         } else
-          scale::restore(hw, b, scaling[i]);
+          scale::restore(hw, b, scaling[i], compressed);
       }
       if (layoutChanged) {
         if (compressed)
@@ -655,7 +655,8 @@ class Flipper {
       if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
       hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
       const uint32_t clear = t.surface ? path.clear : 0;
-      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clear | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc : ps.format[0] & ~clear);
+      hw.wr(b + kSrcFormat, compressed ? (ps.format[0] & ~(clear | ubwc::kFormatFrameMask)) | ubwc::kFormatFrameUbwc | ubwc::kFormatTenBit
+                                                : ps.format[0] & ~clear);
       if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
     }
     // Follow staged values, not current: rollback must restore a failed flush too.

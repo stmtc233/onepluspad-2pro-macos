@@ -23,11 +23,14 @@ constexpr bool isMdssWord(uint64_t pa)
 }
 
 constexpr uint32_t kFormatFrameMask = 3u << 30, kFormatFrameUbwc = 2u << 30;   // SRC_FORMAT
+// SRC_FORMAT: ten bits a colour and two of alpha, whatever the fields of each channel say (dpu_hw_sspp.c:353, MSM_FORMAT_IS_DX).
+// All compressed frames have them (SurfacePixels.h); on the panel's path the pingpong blocks' dither makes eight of them.
+constexpr uint32_t kFormatTenBit = 1u << 14;
 constexpr uint32_t kOpModeDecompress = 1;                                       // SRC_OP_MODE
 constexpr uint32_t kErrorClear = 1u << 31;                                      // UBWC_ERROR_STATUS
-// The unpack order is R, G, B, A, the only one the decoder knows.
+// The unpack order is R, G, B, A, the only one the decoder knows. UBWC_STATIC has bit 31 too for eight bits a colour (dpu_hw_sspp.c:324).
 constexpr Word kPipeWords[] = {
-  {kUnpack, 3u << 24 | 1u << 16 | 0u << 8 | 2u}, {kUbwcStatic, 1u << 31 | 1u << 30}, {kFetchConfig, 0x87u | kHighestBankBit << 18},
+  {kUnpack, 3u << 24 | 1u << 16 | 0u << 8 | 2u}, {kUbwcStatic, 1u << 30}, {kFetchConfig, 0x87u | kHighestBankBit << 18},
   {kCdpCntl, 0xf}, {kCreqLut0, 0x44556677}, {kCreqLut1, 0x00112233},
 };
 constexpr unsigned kPipeWordCount = sizeof kPipeWords / sizeof kPipeWords[0];

@@ -18,8 +18,9 @@ constexpr uint32_t kQseed4Version = 0x3004;
 constexpr uint32_t kHalfSupportH = 5;
 constexpr uint32_t kHalfSupportV = 1;
 constexpr int64_t kInitPhaseRound = 0x4000;
-// RGB8, separable filter from the coefficient LUT, blend, scaler enabled; base is opaque.
-constexpr uint32_t kOpModeSeparableOpaque = (1u << 31) | (2u << 16) | (1u << 14) | 1u;
+// Separable filter from the coefficient LUT, blend, scaler enabled; base is opaque. Eight bits a colour add one more bit
+// (dpu_hw_util.c:377, !MSM_FORMAT_IS_DX), also while the scaler is off (dpu_plane.c:563).
+constexpr uint32_t kOpModeSeparableOpaque = (1u << 31) | (2u << 16) | 1u, kOpModeEightBit = 1u << 14;
 constexpr uint32_t kPixelExtension = 1u << 31;   // SRC_OP_MODE: the explicit pixel-extension region
 constexpr uint32_t kLutY = 0x100, kLutCtrl = 0xa4c, kLutSwap = 1u;
 
@@ -115,12 +116,12 @@ bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
 }
 
 template <class Hw>
-void restore(Hw &hw, uint64_t b, const Saved &s)
+void restore(Hw &hw, uint64_t b, const Saved &s, bool tenBit)
 {
   if (!s.valid)
     return;
   for (unsigned i = 0; i < kCount; ++i)
-    hw.wr(b + kRegs[i], s.value[i]);
+    hw.wr(b + kRegs[i], tenBit && kRegs[i] == 0xa04 ? s.value[i] & ~kOpModeEightBit : s.value[i]);
 }
 
 inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph)
@@ -132,7 +133,7 @@ inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uin
 // Returns the coefficient table written, kSepLuts if nothing was.
 template <class Hw>
 unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
-                 uint32_t pw, uint32_t ph, uint32_t sx, uint32_t sy)
+                 uint32_t pw, uint32_t ph, uint32_t sx, uint32_t sy, bool tenBit)
 {
   Axis x, y;
   if (!axis(sw, pw, s.x, s.w, kHalfSupportH, x) || !axis(sh, ph, s.y, s.h, kHalfSupportV, y))
@@ -169,7 +170,7 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   for (unsigned i = 0; i < kSepLutWords; ++i)
     hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
   hw.wr(b + kLutCtrl, kLutSwap);
-  hw.wr(b + 0xa04, kOpModeSeparableOpaque);
+  hw.wr(b + 0xa04, kOpModeSeparableOpaque | (tenBit ? 0 : kOpModeEightBit));
   return row;
 }
 

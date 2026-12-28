@@ -3,5 +3,5 @@
 # are built from this commit (tools/build-support/turnipmetal.py).
 
 [source]
-url = "https://github.com/yzddmr6/TurnipMetal.git"
-commit = "20f51840c8c2849e208c6e60def9065c5ec51d14"
+url = "https://github.com/stmtc233/TurnipMetal.git"
+commit = "b3902e98019c85f376616ae6da8a4b86374252a7"
