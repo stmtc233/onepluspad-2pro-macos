@@ -8,6 +8,7 @@
 //   uint64_t now();
 //   uint64_t ticks(uint32_t us);
 //   int hold(uint32_t limitUs);     // < 0 if unavailable
+//   void submitted();               // the calling CPU submits a command under the hold
 //   void release(int handle);
 //   bool wanted();                  // true while interrupt-mode commands are active
 //   void arm(uint64_t delayTicks);  // one-shot timer calling ufsCpuQosTimer
@@ -57,15 +58,20 @@ static inline void ufsCpuQosGiveLocked (Port &port, UfsCpuQos &q)
   if (t > q.since) q.heldTicks += t - q.since;
 }
 
-// Command entered flight (thread context). Fast path: one atomic add + one atomic load.
+// Command entered flight (thread context). With the hold taken already, it does not take the port's lock.
 template <class Port>
 static inline void ufsCpuQosBegin (Port &port, UfsCpuQos &q)
 {
   __atomic_add_fetch (&q.inflight, 1U, __ATOMIC_SEQ_CST);
-  if (__atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0 || !__atomic_load_n (&q.limitUs, __ATOMIC_RELAXED)) return;
-  port.lock ();
-  if (__atomic_load_n (&q.inflight, __ATOMIC_SEQ_CST) > 0) ufsCpuQosTakeLocked (port, q);
-  port.unlock ();
+  if (__atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) < 0) {
+    if (!__atomic_load_n (&q.limitUs, __ATOMIC_RELAXED)) return;
+    port.lock ();
+    if (__atomic_load_n (&q.inflight, __ATOMIC_SEQ_CST) > 0) ufsCpuQosTakeLocked (port, q);
+    const bool held = __atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0;
+    port.unlock ();
+    if (!held) return;
+  }
+  port.submitted ();
 }
 
 // Command left flight (thread context). Last one arms the one-shot linger timer.

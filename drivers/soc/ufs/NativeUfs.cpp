@@ -53,6 +53,7 @@ extern "C" {
 int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
 void sm8750_cpuidle_latency_release (int handle);
 void sm8750_cpu_storage_boost (bool busy);
+void sm8750_cpu_storage_submit (void);
 }
 
 static UfsRootDiagnostics gRootDiagnostic;
@@ -503,6 +504,7 @@ struct XnuCpuQosPort {
     }
     return handle;
   }
+  void submitted () { sm8750_cpu_storage_submit (); }
   void release (int handle) {
     sm8750_cpu_storage_boost (false);
     sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, 0);

@@ -19,6 +19,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -628,11 +629,13 @@ struct FakeQosPort {
   int activeHandle = -1;
   uint32_t lastLimit = 0;
   unsigned holdCalls = 0;
+  unsigned submitCalls = 0;
   unsigned releaseCalls = 0;
   unsigned lockCalls = 0;
   unsigned armCalls = 0;
   unsigned cancelCalls = 0;
   uint64_t lastDelayUs = 0;
+  std::function<void ()> beforeLock;
 
   uint64_t now () const { return nowUs; }
   uint64_t ticks (uint32_t us) const { return us; }
@@ -643,6 +646,11 @@ struct FakeQosPort {
     ++holdCalls;
     activeHandle = nextHandle++;
     return activeHandle;
+  }
+  void submitted ()
+  {
+    assert (!locked && activeHandle >= 0);
+    ++submitCalls;
   }
   void release (int handle)
   {
@@ -662,7 +670,13 @@ struct FakeQosPort {
     assert (!locked);
     ++cancelCalls;
   }
-  void lock () { assert (!locked); locked = true; ++lockCalls; }
+  void lock ()
+  {
+    if (auto run = std::exchange (beforeLock, nullptr)) run ();
+    assert (!locked);
+    locked = true;
+    ++lockCalls;
+  }
   void unlock () { assert (locked); locked = false; }
 };
 
@@ -777,6 +791,8 @@ static void testCpuQosLifecycle ()
   ufsCpuQosBegin (port, q);
   assert (port.holdCalls == 1 && port.lockCalls == locksAfterFirst);
 
+  assert (port.submitCalls == 2);
+
   // First command completes while second is still in flight -> no linger timer armed yet.
   port.nowUs += 50;
   ufsCpuQosEnd (port, q);
@@ -813,6 +829,7 @@ static void testCpuQosLifecycle ()
 
   ufsCpuQosBegin (port, q);
   assert (port.holdCalls == 2 && port.activeHandle < 0); // suppressed while quiesced
+  assert (port.submitCalls == 4);
   ufsCpuQosEnd (port, q);
 
   // Resume re-enables holds.
@@ -822,6 +839,16 @@ static void testCpuQosLifecycle ()
   ufsCpuQosEnd (port, q);
   ufsCpuQosQuiesce (port, q);
   assert (port.activeHandle < 0);
+}
+
+// Two commands enter flight together: the one that finds the hold taken once it has the lock reports its CPU too.
+static void testCpuQosSecondSubmitter ()
+{
+  FakeQosPort port;
+  UfsCpuQos q;
+  port.beforeLock = [&] { ufsCpuQosBegin (port, q); };
+  ufsCpuQosBegin (port, q);
+  assert (q.inflight == 2 && port.holdCalls == 1 && port.submitCalls == 2);
 }
 
 } // namespace
@@ -904,6 +931,7 @@ int main ()
     assert (!liveRec.called);
   }
   testCpuQosLifecycle ();
+  testCpuQosSecondSubmitter ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

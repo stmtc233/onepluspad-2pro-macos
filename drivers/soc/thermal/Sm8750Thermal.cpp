@@ -175,6 +175,10 @@ extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint6
 }
 extern "C" void sm8750_cpu_input_boost(void) { boostInputNow(); }
 extern "C" void sm8750_cpu_storage_boost(bool busy) { boostStorage(busy); }
+// The SCMI domain is the MPIDR's Aff2, as in prepareHardware().
+extern "C" void sm8750_cpu_storage_submit(void) {
+    if ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 255) boostStoragePrime();
+}
 
 class Sm8750Thermal : public IOService {
     OSDeclareDefaultStructors(Sm8750Thermal)
