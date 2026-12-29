@@ -16,7 +16,7 @@
 //     2 no copy ever reads a surface WindowServer is drawing, the panel equals the reference composition whenever everything is idle and
 //     at the end; with defer=0 (before 2026-11-12) the same workload tears (the race of 2026-11-11, reproduced); a slow GPU (fence
 //     waits that give up) still ends with the right frame; flip mode never shows a flipped surface while a cursor is on;
-//   - the panel before the first frame (startPlan): the rule's table, XNU's console choice, and a model of the text console's painting
+//   - the panel before the first frame (startPlan): the rule's table and a model of the text console's painting
 //     rules over twenty screens of log: the framebuffer kept under -v is exactly the console's text; the old fill (#203050) stays
 //     behind the text with black stroke lines through it (the bluish background of 2026-11-12, reproduced).
 //   - the copy's prepare of a surface Sm8750Dpu's window also holds (sm8750PrepareSurface against XNU's read-only rule): never refused,
@@ -2134,7 +2134,7 @@ struct ConsoleModel {
   }
   void start(const StartPlan &plan)   // NativeGopDisplay::start, as the kernel does it (bars: not modelled)
   {
-    if (plan.kind == StartFill::Black || plan.kind == StartFill::Colour)
+    if (plan.kind == StartFill::Colour)
       for (uint32_t &p : panel) p = plan.pixel;
   }
   uint64_t differences() const   // pixels not as the console means them (its cells drawn whole); the scan-out ignores the alpha byte
@@ -2152,22 +2152,13 @@ struct ConsoleModel {
 
 static void testStartFill()
 {
-  // the rule: bars, then an asked-for colour, then a text console kept, else black
-  for (int bars = 0; bars < 2; bars++)
-    for (int given = 0; given < 2; given++)
-      for (int text = 0; text < 2; text++) {
-        const StartPlan p = startPlan(bars, given, 0x123456, text);
-        if (bars) CHECK(p.kind == StartFill::Bars);
-        else if (given) CHECK(p.kind == StartFill::Colour && p.pixel == 0xff123456);
-        else if (text) CHECK(p.kind == StartFill::Keep);
-        else CHECK(p.kind == StartFill::Black && p.pixel == kBlack);
-      }
-  CHECK(startPlan(false, true, 0xff203050, false).pixel == 0xff203050);   // the alpha byte is the driver's, whatever was given
-  CHECK(startPlan(false, true, 0, true).kind == StartFill::Colour && startPlan(false, true, 0, true).pixel == kBlack);
-  // XNU's choice of console (PE_create_console): graphics only with a display mode and neither -v nor vc-text
-  CHECK(!textConsole(1, false, 0));
-  CHECK(!textConsole(2, false, 0));
-  CHECK(textConsole(1, true, 0) && textConsole(1, false, 1) && textConsole(0, false, 0) && textConsole(0, true, 7));
+  CHECK(startPlan(false, false, 0).kind == StartFill::Keep);
+  CHECK(startPlan(true, false, 0).kind == StartFill::Bars);
+  CHECK(startPlan(true, true, 0x123456).kind == StartFill::Bars);
+  const StartPlan colour = startPlan(false, true, 0xff203050);
+  CHECK(colour.kind == StartFill::Colour && colour.pixel == 0xff203050);
+  const StartPlan blackFill = startPlan(false, true, 0);
+  CHECK(blackFill.kind == StartFill::Colour && blackFill.pixel == kBlack);
 
   // A verbose boot: the console ran a while (the screen full of text), then the driver started, then the log went on.
   for (uint32_t seed = 1; seed <= 3; seed++) {
@@ -2177,7 +2168,7 @@ static void testStartFill()
       std::mt19937 rng(seed * 7919);
       for (int i = 0; i < 40; i++) console.line(rng);
       CHECK(console.differences() == 0);   // before the driver, the console's picture is its cells
-      const StartPlan plan = startPlan(false, k.given, k.rgb, textConsole(1, true, 0));
+      const StartPlan plan = startPlan(false, k.given, k.rgb);
       console.start(plan);
       for (int i = 0; i < 3; i++) console.line(rng);
       const uint64_t early = console.differences();
