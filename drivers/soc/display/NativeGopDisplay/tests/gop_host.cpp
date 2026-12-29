@@ -2467,8 +2467,85 @@ static void testExternal()
   CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
 }
 
+static unsigned drawnWhileShown(bool hold, bool ruleKnows)
+{
+  constexpr int A = 1, B = 2, C = 3;
+  constexpr unsigned kLatchB = 25;
+  HeldFrame held;
+  if (hold) held.hold(10);
+  const auto onPanel = [&](unsigned ms) { return ms >= kLatchB ? B : held.shown ? 0 : A; };
+  const auto drawn = [&](int surface, unsigned from, unsigned to) {
+    for (unsigned ms = from; ms < to; ++ms)
+      if (onPanel(ms) == surface) return 1u;
+    return 0u;
+  };
+  unsigned torn = drawn(A, 10, 15);
+  const int record = A;   // of what is displayed, until B's swap completes
+  const bool changes = ruleKnows ? held.changes(A != record, true) : A != record;
+  torn += drawn(changes ? C : B, 21, 27);
+  return torn;
+}
+
+static void testModeChange()
+{
+  CHECK(drawnWhileShown(false, true) == 2);    // as it was
+  CHECK(drawnWhileShown(true, false) == 1);    // the copy alone: the dropped swap still hands B back
+  CHECK(drawnWhileShown(true, true) == 0);
+
+  HeldFrame held;
+  CHECK(!held.changes(false, true) && held.changes(true, true) && !held.changes(false, false));
+  held.hold(10);
+  CHECK(held.shown && held.changes(false, true) && !held.changes(false, false));
+  held.completed(1, 10);                       // pre-change swap completing while shown
+  CHECK(held.changes(false, true));
+  held.completed(1, 11);                       // swap completing while flip failed (shown still true)
+  CHECK(held.changes(false, true));
+  held.flipped();                              // next frame latched on panel, swap not completed yet
+  CHECK(!held.shown && held.changes(false, true));
+  held.completed(1, 10);                       // old pre-change swap still cannot clear staleMin
+  CHECK(held.changes(false, true));
+  held.completed(2, 11);                       // cursor-only swap
+  CHECK(held.changes(false, true));
+  held.completed(1, 11);                       // first post-change layer-0 swap clears staleMin
+  CHECK(!held.changes(false, true));
+  held.hold(0);                                // doneSerial == 0: serial 1 clears it
+  CHECK(held.changes(false, true));
+  held.flipped();
+  held.completed(1, 0);
+  CHECK(held.changes(false, true));
+  held.hold(5);                                // back-to-back mode change refreshes generation
+  CHECK(held.shown && held.changes(false, true));
+  held.flipped();
+  held.completed(1, 5);
+  CHECK(held.changes(false, true));
+  held.completed(1, 6);
+  CHECK(!held.changes(false, true));
+
+  // UBWC compressed planes extend through whole 16-row tile groups (2400 is already a multiple of 16; 2136 rounds to 2144).
+  CHECK(scanoutBytes(13568, 2400, 0) == 2400ull * 13568);
+  CHECK(scanoutBytes(12800, 2136, 139264) == 139264 + 2144ull * 12800);
+
+  // Parallel raw-copy slicing: page-aligned interior boundaries and exact total coverage.
+  CHECK(gopcopy::byteSliceCount(0, 4096, 6) == 0);
+  CHECK(gopcopy::byteSliceCount(512, 4096, 6) == 1);
+  const auto tiny = gopcopy::byteSliceAt(512, 4096, 6, 0);
+  CHECK(tiny.offset == 0 && tiny.length == 512);
+  constexpr uint64_t kRaw = 139264 + 2144ull * 12800 + 123;
+  const unsigned n = gopcopy::byteSliceCount(kRaw, 4096, 6);
+  CHECK(n == 6);
+  uint64_t cursor = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    const auto s = gopcopy::byteSliceAt(kRaw, 4096, 6, i);
+    CHECK(s.offset == cursor && (s.offset % 4096) == 0 && s.length > 0);
+    if (i + 1 < n) CHECK((s.length % 4096) == 0);
+    cursor += s.length;
+  }
+  CHECK(cursor == kRaw);
+}
+
 int main()
 {
+    testModeChange();
     testPresentationContent();
     testRefreshContract();
     testModes();

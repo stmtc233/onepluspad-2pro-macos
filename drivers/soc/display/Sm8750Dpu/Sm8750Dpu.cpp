@@ -797,7 +797,8 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
     return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
 #if !SM8750_DPU_COMMAND_PANEL
-  if (name && name->isEqualTo(kSm8750DpuModeFunction)) return modeFunction(unsigned(uintptr_t(p1)));
+  if (name && name->isEqualTo(kSm8750DpuModeFunction))
+    return modeFunction(unsigned(uintptr_t(p1)), static_cast<Sm8750DpuFlipRequest *>(p2), reinterpret_cast<uintptr_t>(p3));
   if (name && name->isEqualTo(kSm8750DpuSteadyFunction)) return steadyFunction(p1 != nullptr);
 #endif
 #if SM8750_DPU_EXTERNAL

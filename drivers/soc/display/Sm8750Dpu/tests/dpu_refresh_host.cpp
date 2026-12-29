@@ -173,7 +173,12 @@ static void testModes()
 
   Lit refused(0);
   refused.granted = false;
-  CHECK(timing::change(refused, kCtl, kModes[0], kModes[1]) && !refused.stores);
+  bool flushed = true;
+  CHECK(timing::change(refused, kCtl, kModes[0], kModes[1], 1u << 0, &flushed) && !flushed && !refused.stores);
+  Lit fused(0.1);
+  fused.flush = 0;
+  flushed = false;
+  CHECK(!timing::change(fused, kCtl, kModes[0], kModes[1], 1u << 0, &flushed) && flushed && !fused.mixed && fused.scans(kModes[1]) && !fused.flush);
   Lit deaf(0);
   deaf.deaf = true;
   CHECK(timing::change(deaf, kCtl, kModes[0], kModes[1]) && !deaf.regs[dsiReg(0, kDsiTimingDb)]);

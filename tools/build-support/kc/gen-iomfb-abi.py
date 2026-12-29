@@ -45,6 +45,7 @@ PURE_VIRTUAL_CANDIDATES = (
 )
 # Return types of the slots a driver overrides or calls (from AppleParavirtDisplay's and IOMobileFramebufferLegacy's code).
 RETURNS = {
+    'swapWillChangeDisplayedData': 'bool',
     'has_multiple_dcp': 'void', 'supports_write_debug_info': 'bool', 'is_main_display': 'bool', 'display_width': 'uint32_t',
     'display_height': 'uint32_t', 'start_hardware': 'bool', 'are_timings_enabled': 'bool', 'async_swap_supported': 'bool',
     'swap_begin_gated': 'IOReturn', 'stop_hardware_gated': 'IOReturn', 'do_power_state_change_gated': 'IOReturn',

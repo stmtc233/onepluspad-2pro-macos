@@ -578,6 +578,38 @@ struct InFlight {
     return true;
   }
 };
+// The bytes the DPU fetches of a surface, from its flags (compressed) or its first row on: whole tiles, 16 rows at a time (SurfacePixels.h).
+constexpr uint64_t scanoutBytes(uint64_t rowBytes, uint64_t height, uint64_t flagsBytes)
+{
+  return flagsBytes ? flagsBytes + (height + 15) / 16 * 16 * rowBytes : height * rowBytes;
+}
+
+// A mode change with a frame on the panel. WindowServer forgets which of its surfaces are shown before it asks for one, and draws the
+// second frame after it into the one still scanned out. So the panel shows the driver's copy from before the change until the next flip.
+// The family's record of what is displayed names the surface until a layer-0 swap from after the change completes.
+struct HeldFrame {
+  volatile bool shown = false;        // the DPU scans the copy, no surface of WindowServer's
+  volatile uint64_t staleMin = 0;     // 0: record matches panel; >0: cleared by a layer-0 swap with serial >= staleMin
+
+  void hold(uint64_t doneSerial)
+  {
+    __atomic_store_n(&shown, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&staleMin, doneSerial + 1, __ATOMIC_RELEASE);
+  }
+  void flipped() { __atomic_store_n(&shown, false, __ATOMIC_RELEASE); }
+  void completed(uint32_t layers, uint64_t serial)   // after swap_complete_gated(); cursor-only leaves layer 0's record alone
+  {
+    if (!(layers & 1u) || __atomic_load_n(&shown, __ATOMIC_ACQUIRE))
+      return;
+    uint64_t mark = __atomic_load_n(&staleMin, __ATOMIC_ACQUIRE);
+    if (mark && serial >= mark)
+      __atomic_compare_exchange_n(&staleMin, &mark, uint64_t(0), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  }
+  bool changes(bool recordDiffers, bool hasBase) const
+  {
+    return recordDiffers || (hasBase && __atomic_load_n(&staleMin, __ATOMIC_ACQUIRE) != 0);
+  }
+};
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
 inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 {

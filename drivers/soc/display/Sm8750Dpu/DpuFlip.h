@@ -49,6 +49,9 @@
 #include "DpuScale.h"
 #include "DpuUbwc.h"
 #include "Sm8750DpuFlipClient.h"
+#if !SM8750_DPU_COMMAND_PANEL
+#include "DpuTiming.h"
+#endif
 
 namespace sm8750dpu {
 namespace flip {
@@ -1310,7 +1313,14 @@ class Flipper {
     summary(false);
     return why;
   }
-  uint32_t flipSurface(Sm8750DpuFlipRequest &r, bool producerComplete = false)
+  struct PreparedBase {
+    int slot = -1;
+    bool baseChanged = false;
+    CleanEpoch::Action action = CleanEpoch::Action::refused;
+    Target target{};
+  };
+  uint32_t flipSurface(Sm8750DpuFlipRequest &r, bool producerComplete = false, bool callerCleaned = false,
+                       PreparedBase *prepareOnly = nullptr)
   {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
@@ -1367,9 +1377,17 @@ class Flipper {
       st.mapUs += mapUs;
     }
     const uint64_t c0 = hw.nowUs();
-    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped);
+    const auto action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped, callerCleaned);
     if (action == CleanEpoch::Action::refused) return refuse(r, kSm8750DpuFlipClean);
     const uint64_t cleanUs = hw.nowUs() - c0;
+    const uint32_t start = Out::kSurfaces.iova(unsigned(s)) + uint32_t(r.offset);
+    const Target t{start + uint32_t(r.flagsBytes), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
+                   r.flagsRowBytes ? start : 0, r.flagsRowBytes};
+    const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
+    if (prepareOnly) {
+      *prepareOnly = {s, baseChanged, action, t};
+      return r.result = kSm8750DpuFlipShown;
+    }
     PreparedCursor pc{};
     const uint32_t curErr = prepareCursor(r.cursor, pc, false);
     if (curErr != kSm8750DpuFlipShown) {
@@ -1377,10 +1395,6 @@ class Flipper {
       ++st.refused[curErr];   // nobody could copy the frame and draw the cursor into it: shown without
       pc = {cursorReady, -1, {}};
     }
-    const uint32_t start = Out::kSurfaces.iova(unsigned(s)) + uint32_t(r.offset);
-    const Target t{start + uint32_t(r.flagsBytes), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
-                   r.flagsRowBytes ? start : 0, r.flagsRowBytes};
-    const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
     const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
                                             cursorSlots.pending >= 0);
     const bool curNeedsWait = pc.apply && (curNewProgram || !cursorCurrent.sameGeometry(pc.target));
@@ -1462,7 +1476,7 @@ class Flipper {
     ++st.toBoot;
     return r.result;
   }
-  uint32_t request(Sm8750DpuFlipRequest &r, bool producerComplete = false)
+  uint32_t request(Sm8750DpuFlipRequest &r, bool producerComplete = false, bool callerCleaned = false)
   {
     if (r.size < sizeof(Sm8750DpuFlipRequest) || r.version != kSm8750DpuFlipVersion) {
       if (sm8750DpuFlipResultFits(r.size)) r.result = kSm8750DpuFlipVersionMismatch;
@@ -1473,8 +1487,73 @@ class Flipper {
     r.latchSeq = 0;
     if (state == State::ready) settle();
     if (r.keepBase) return flipCursorOnly(r);
-    return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
+    return r.surface ? flipSurface(r, producerComplete, callerCleaned) : toBoot(r);
   }
+#if !SM8750_DPU_COMMAND_PANEL
+  // Switch the panel mode and optionally stage+flush a base surface (the held copy) on the same frame boundary.
+  template <class TimingIo>
+  const char *changeMode(TimingIo &io, unsigned toMode, Sm8750DpuFlipRequest *held = nullptr, bool callerCleaned = false)
+    requires(Out::kPanel && !Out::kCommand)
+  {
+    if (state == State::ready) settle();
+    PreparedBase b{};
+    bool haveHeld = false;
+    if (held) {
+      if (held->size < sizeof(Sm8750DpuFlipRequest) || held->version != kSm8750DpuFlipVersion) {
+        if (sm8750DpuFlipResultFits(held->size)) held->result = kSm8750DpuFlipVersionMismatch;
+      } else {
+        held->latched = 0;
+        held->latchUs = held->workUs = 0;
+        held->latchTimeAbs = held->latchSeq = 0;
+        if (held->output != kSm8750DpuPanel || held->keepBase || !held->surface)
+          refuse(*held, kSm8750DpuFlipFormat);
+        else if (flipSurface(*held, false, callerCleaned, &b) == kSm8750DpuFlipShown)
+          haveHeld = b.baseChanged;
+      }
+    }
+    hold();
+    if (haveHeld) {
+      if (slices::waitFlush(io, unsigned(path.ctl), ~0u, timing::kLatchUs) < 0) {
+        refuse(*held, kSm8750DpuFlipPaused);
+        vsyncOff();
+        return "an earlier flush is still pending";
+      }
+      settle();
+      if (b.slot == slots.shown && sameTarget(current, b.target) && programmedValid && sameTarget(programmed, b.target)) {
+        haveHeld = false;
+        held->result = kSm8750DpuFlipShown;
+      } else {
+        slots.pending = b.slot;
+        programBase(b.target);
+      }
+    }
+    bool flushed = false;
+    const char *why = timing::change(io, unsigned(path.ctl), kModes[mode], kModes[toMode], haveHeld ? path.flushMask : 0u, &flushed);
+    if (!why) mode = toMode;
+    if (haveHeld) {
+      const bool baseLatched = !why || (flushed && !(io.rd(slices::ctlReg(unsigned(path.ctl), kCtlFlush)) & path.flushMask));
+      if (baseLatched) {
+        acceptLatch();
+        held->result = kSm8750DpuFlipShown;
+        held->latched = 1;
+        ++st.flips;
+        st.compressedFlips += b.target.flagsStride != 0;
+        ++st.windowFlips;
+        st.recordCleanShown(b.action);
+      } else if (flushed) {
+        unlatched = true;
+        pendingFlushMask |= path.flushMask;
+        refuse(*held, kSm8750DpuFlipLatch);
+      } else {
+        programmedValid = false;
+        slots.pending = -1;
+        refuse(*held, kSm8750DpuFlipPaused);
+      }
+    }
+    vsyncOff();
+    return why;
+  }
+#endif
 
   // The watch while a surface is shown (the caller's thread, every cfg.watchS): faults and underruns told. Also the summary.
   void watch()
@@ -1680,8 +1759,14 @@ class Flipper {
   }
 
  private:
-  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, bool mapped)
+  CleanEpoch::Action cleanForFlip(unsigned s, const Sm8750DpuFlipRequest &r, uint64_t bytes, bool producerComplete, bool mapped,
+                                  bool callerCleaned = false)
   {
+    if (callerCleaned && !cfg.forceFullClean) {
+      cleanEpochs[s] = {};
+      hw.barrier();
+      return CleanEpoch::Action::skipped;
+    }
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = shared.tables.l3(Out::kSurfaces, s);
     const bool reportMap = mapped && st.maps <= cfg.detailFlips;

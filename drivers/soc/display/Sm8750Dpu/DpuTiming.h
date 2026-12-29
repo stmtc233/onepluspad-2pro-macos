@@ -61,8 +61,9 @@ void stage(Io &io, const cold::Image &to, unsigned hz)
 
 // Null once `to` is scanned out, else why not, and `from` runs on. The caller keeps every other flush of the CTL out.
 template <class Io>
-const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
+const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to, uint32_t extraFlush = 0, bool *flushed = nullptr)
 {
+  if (flushed) *flushed = false;
   cold::Image now, next;
   if (!cold::image(from, &now) || !cold::image(to, &next)) return "no link timing for the mode";
   if (waitFlush(io, ctl, ~0u, kLatchUs) < 0) return "an earlier flush is still pending";
@@ -79,12 +80,12 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
     if (line >= first && line <= last) break;
     io.irqRestore(interrupts);
   }
-  const auto put = [&](const cold::Image &image, const Mode &mode) {
+  const auto put = [&](const cold::Image &image, const Mode &mode, uint32_t mask) {
     stage(io, image, mode.hz);
     io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
-    io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+    io.wr(ctlReg(ctl, kCtlFlush), mask);
   };
-  const auto taken = [&]() -> const char * {
+  const auto taken = [&](uint32_t mask) -> const char * {
     // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
     Frames edge;
     const bool ended = waitFrameEdge(io, kLatchUs, &edge);
@@ -94,14 +95,16 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
       io.wr(dsiReg(l, kDsiTimingDb), 0);
     }
     if (!ended) return "no frame followed";
-    return waitFlush(io, ctl, kFlushIntf, kLatchUs) < 0 ? "the timing engines did not take the mode" : nullptr;
+    return waitFlush(io, ctl, mask, kLatchUs) < 0 ? "the timing engines did not take the mode" : nullptr;
   };
-  put(next, to);
+  const uint32_t mask = kFlushIntf | extraFlush;
+  put(next, to, mask);
+  if (flushed) *flushed = true;
   io.irqRestore(interrupts);
-  const char *why = taken();
+  const char *why = taken(mask);
   if (why) {   // else the next wake starts the engines with the words of the mode that was refused
-    put(now, from);
-    taken();
+    put(now, from, kFlushIntf);
+    taken(kFlushIntf);
   }
   const uint32_t runs = scanoutKbps(why ? from : to);
   if (runs < scanoutKbps(from) || runs < scanoutKbps(to)) io.bandwidth(runs);

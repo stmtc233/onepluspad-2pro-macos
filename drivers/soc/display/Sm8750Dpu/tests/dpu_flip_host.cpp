@@ -1503,6 +1503,151 @@ static void testCursorOnlyMoves()
   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
 }
 
+static void testModeChangeFlip()
+{
+  struct ModeIo {
+    DpuModel &dpu;
+    HostHw &hw;
+    bool grantBw = true, keepIntfFlush = false;
+    uint32_t lastFlush = 0, flushWrites = 0;
+    uint64_t nextFrameUs = 0;
+    uint32_t rd(uint64_t pa)
+    {
+      if (pa == slices::intfReg(1, kIntfLineCount)) return 400;   // inside active first half
+      return dpu.rd(pa);
+    }
+    void wr(uint64_t pa, uint32_t v)
+    {
+      if (pa == DpuModel::kFlush) {
+        lastFlush = v;
+        ++flushWrites;
+      }
+      dpu.wr(pa, v);
+    }
+    void advance(uint64_t us)
+    {
+      hw.now += us;
+      if (hw.now >= nextFrameUs) {
+        nextFrameUs = hw.now + 8333;
+        const uint32_t kept = keepIntfFlush ? (dpu.pendingFlush & slices::kFlushIntf) : 0u;
+        if (keepIntfFlush && !dpu.latchNever && dpu.pendingFlush) {
+          for (unsigned i = 0; i < kPipeCount; ++i)
+            if ((dpu.pendingFlush >> kPipes[i].flushBit) & 1u) dpu.latchPipe(i);
+          dpu.pendingFlush = kept;
+          ++dpu.frameCount;
+          return;
+        }
+        dpu.frame();
+      }
+    }
+    void delayUs(uint32_t us) { advance(us); }
+    void sleepMs(uint32_t ms) { advance(uint64_t(ms) * 1000); }
+    uint64_t nowUs() { return hw.now; }
+    uintptr_t irqOff() { return 0; }
+    void irqRestore(uintptr_t) {}
+    bool bandwidth(uint32_t) { return grantBw; }
+  };
+
+  unsigned higher = 0;
+  for (unsigned i = 1; i < sizeof kModes / sizeof kModes[0]; ++i)
+    if (scanoutKbps(kModes[i]) > scanoutKbps(kModes[higher])) higher = i;
+  CHECK(higher != 0);
+
+  // Normal fused mode + base switch with callerCleaned=true skips surfaceCleanPhysical.
+  {
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
+    FakeSurface held(0x8d4000000ull, 2400ull * 13568);
+    Sm8750DpuFlipRequest ra = req(&a);
+    CHECK(r.f.request(ra) == kSm8750DpuFlipShown && r.f.slots.shown == 0);
+    r.f.st.cleans = 0;
+    ModeIo io{r.dpu, r.hw};
+    io.nextFrameUs = r.hw.now + 1000;
+    Sm8750DpuFlipRequest rh = req(&held);
+    CHECK(!r.f.changeMode(io, higher, &rh, true));
+    CHECK(rh.result == kSm8750DpuFlipShown && rh.latched == 1 && r.f.mode == higher);
+    CHECK(r.f.slots.shown == 1 && r.f.st.cleans == 0 && io.flushWrites == 1);
+    CHECK(io.lastFlush == (slices::kFlushIntf | r.f.path.flushMask));
+    // Already-shown held surface: timing-only flush, no pipe flush bits.
+    io.lastFlush = 0;
+    io.flushWrites = 0;
+    Sm8750DpuFlipRequest rh2 = req(&held);
+    CHECK(!r.f.changeMode(io, 0, &rh2, true));
+    CHECK(rh2.result == kSm8750DpuFlipShown && !rh2.latched && r.f.mode == 0);
+    CHECK(io.flushWrites == 1 && io.lastFlush == slices::kFlushIntf);
+    // forceFullClean overrides callerCleaned.
+    r.f.cfg.forceFullClean = true;
+    Sm8750DpuFlipRequest ra2 = req(&a);
+    CHECK(!r.f.changeMode(io, higher, &ra2, true));
+    CHECK(ra2.result == kSm8750DpuFlipShown && ra2.latched == 1 && r.f.st.cleans == 1 && r.f.slots.shown == 0);
+    r.letGo();
+  }
+  // Pre-flush failure (bandwidth denied): rolls back programmedValid/slots.pending and returns Paused (not Latch).
+  {
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface held(0x8d4000000ull, 2400ull * 13568);
+    ModeIo io{r.dpu, r.hw};
+    io.grantBw = false;
+    io.nextFrameUs = r.hw.now + 1000;
+    Sm8750DpuFlipRequest rh = req(&held);
+    CHECK(r.f.changeMode(io, higher, &rh, true) != nullptr);
+    CHECK(rh.result == kSm8750DpuFlipPaused && !rh.latched && r.f.mode == 0);
+    CHECK(!r.f.programmedValid && r.f.slots.pending == -1 && io.flushWrites == 0);
+    Sm8750DpuFlipRequest retry = req(&held);
+    CHECK(r.f.request(retry) == kSm8750DpuFlipShown && r.f.slots.shown == 0 && r.f.programmedValid);
+    r.letGo();
+  }
+  // Undersized held request: rejected before touching output fields.
+  {
+    Rig r;
+    CHECK(r.ready());
+    ModeIo io{r.dpu, r.hw};
+    io.nextFrameUs = r.hw.now + 1000;
+    Sm8750DpuFlipRequest bad{};
+    bad.size = sizeof(Sm8750DpuFlipRequest) - 1;
+    bad.version = kSm8750DpuFlipVersion;
+    bad.latched = 7;
+    CHECK(!r.f.changeMode(io, higher, &bad, true));
+    CHECK(bad.result == kSm8750DpuFlipVersionMismatch && bad.latched == 7);
+  }
+  // Post-flush timeout where base stays pending: keeps unlatched/pendingFlushMask/slots.pending until settle().
+  {
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface held(0x8d4000000ull, 2400ull * 13568);
+    ModeIo io{r.dpu, r.hw};
+    io.nextFrameUs = r.hw.now + 1000;
+    r.dpu.latchNever = true;
+    Sm8750DpuFlipRequest rh = req(&held);
+    CHECK(r.f.changeMode(io, higher, &rh, true) != nullptr);
+    CHECK(rh.result == kSm8750DpuFlipLatch && !rh.latched && r.f.unlatched);
+    CHECK((r.f.pendingFlushMask & r.f.path.flushMask) == r.f.path.flushMask && r.f.slots.pending == 0);
+    r.dpu.latchNever = false;
+    r.dpu.frame();
+    r.f.settle();
+    CHECK(!r.f.unlatched && r.f.slots.shown == 0 && r.f.slots.pending == -1);
+    r.letGo();
+  }
+  // Post-flush partial latch: base bits cleared even though kFlushIntf timed out.
+  {
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface held(0x8d4000000ull, 2400ull * 13568);
+    ModeIo io{r.dpu, r.hw};
+    io.nextFrameUs = r.hw.now + 1000;
+    io.keepIntfFlush = true;
+    const unsigned from = r.f.mode;
+    Sm8750DpuFlipRequest rh = req(&held);
+    CHECK(r.f.changeMode(io, higher, &rh, true) != nullptr);
+    CHECK(io.flushWrites == 2 && io.lastFlush == slices::kFlushIntf && r.f.mode == from);
+    CHECK(rh.result == kSm8750DpuFlipShown && rh.latched == 1 && !r.f.unlatched);
+    CHECK(r.f.slots.shown == 0 && r.f.slots.pending == -1);
+    r.letGo();
+  }
+}
+
 int main(int argc, char **argv)
 {
   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
@@ -1546,6 +1691,7 @@ int main(int argc, char **argv)
   testVblankOffDelay();
   testCursorPlane();
   testCursorOnlyMoves();
+  testModeChangeFlip();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

@@ -695,32 +695,31 @@ struct TimingIo {
 unsigned gModeAsked;   // under gLock; the panel's is gFlipper.mode, another one only while it sleeps
 
 // Under gLock, the panel awake.
-const char *takeMode()
+const char *takeMode(Sm8750DpuFlipRequest *held = nullptr, bool cleaned = false)
 {
   const unsigned from = gFlipper.mode, to = gModeAsked;
   if (to == from) return nullptr;
   TimingIo io;
-  gFlipper.hold();
-  const char *why = timing::change(io, unsigned(gFlipper.path.ctl), kModes[from], kModes[to]);
-  if (!why) {
-    gFlipper.mode = to;
-    gOwner->setProperty("sm8750-dpu-refresh-mhz", kModes[to].hz * 1000ull, 64);
-  }
-  gFlipper.vsyncOff();
+  const char *why = gFlipper.changeMode(io, to, held, cleaned);
+  if (!why) gOwner->setProperty("sm8750-dpu-refresh-mhz", kModes[to].hz * 1000ull, 64);
   note("panel: %u Hz -> %u Hz: %s", kModes[from].hz, kModes[to].hz, why ? why : "done");
   return why;
 }
 }  // namespace
 
-IOReturn modeFunction(unsigned mode)
+IOReturn modeFunction(unsigned mode, Sm8750DpuFlipRequest *held, uintptr_t handoff)
 {
   if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
   if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
   IOLockLock(gLock);
   gModeAsked = mode;
-  const char *why = gPanelPaused ? nullptr : takeMode();
+  if (held && sm8750DpuFlipResultFits(held->size)) held->result = kSm8750DpuFlipPaused;
+  const bool before = gFlipper.watching();
+  const char *why = gPanelPaused ? nullptr : takeMode(held, (handoff & kSm8750DpuFlipCleaned) != 0);
   if (why) gModeAsked = gFlipper.mode;
+  const bool after = gFlipper.watching();
   IOLockUnlock(gLock);
+  if (after && !before) gWatch.kick();
   return why ? kIOReturnIOError : kIOReturnSuccess;
 }
 #endif
@@ -902,7 +901,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   }
 #if SM8750_DPU_EXTERNAL
   if (r->output == kSm8750DpuExternal) {
-    externalFlip(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
+    externalFlip(*r, (reinterpret_cast<uintptr_t>(handoff) & kSm8750DpuFlipProducerComplete) != 0);
     return true;
   }
 #endif
@@ -928,7 +927,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     return true;
   }
   const bool before = gFlipper.watching();
-  gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
+  gFlipper.request(*r, (reinterpret_cast<uintptr_t>(handoff) & kSm8750DpuFlipProducerComplete) != 0);
   const bool after = gFlipper.watching();
   IOLockUnlock(lock);
   if (after && !before) gWatch.kick();

@@ -60,8 +60,9 @@ struct Sm8750DpuVsyncRequest {
   uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
 };
 
-// The panel's refresh rate: p1 is the mode's place in the board's kModes, a video-mode panel's. Returns kIOReturnSuccess once the panel is
-// scanned out in it, else it runs as before. A panel that is asleep takes the mode as it wakes. Blocks for a few frames, as a flip does.
+// The panel's refresh rate: p1 is the mode's place in the board's kModes, a video-mode panel's. Optional p2 is a
+// Sm8750DpuFlipRequest whose base surface is staged and flushed with the timing change, and p3 is its handoff bitmask.
+// While asleep only the mode is accepted for wake. The optional surface is synchronous and returns Paused in that case.
 #define kSm8750DpuModeFunction "Sm8750DpuMode"
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
@@ -78,8 +79,9 @@ struct Sm8750DpuScanoutRequest {
   int error;                  // callback result
   uint32_t output;            // Sm8750DpuOutputId
 };
-// Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
-constexpr uintptr_t kSm8750DpuFlipProducerComplete = 1;
+// Optional pointer-sized bitmask in handoff. Legacy callers pass nullptr.
+constexpr uintptr_t kSm8750DpuFlipProducerComplete = 1;   // GPU finished writing a WC IOSurface
+constexpr uintptr_t kSm8750DpuFlipCleaned = 2;            // caller cleaned [offset, offset + scanoutBytes) to PoC with DSB
 
 enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipShown = 0,     // latched: on the panel

@@ -10,6 +10,7 @@
 
 class IOService;
 class OSSymbol;
+struct Sm8750DpuFlipRequest;
 struct Sm8750DpuScanoutRequest;
 struct Sm8750DpuOutputRequest;
 struct Sm8750DpuTiming;
@@ -31,7 +32,7 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
 void panelBandwidth(uint32_t kbps);                         // Sm8750Dpu.cpp: of its mode
 #if !SM8750_DPU_COMMAND_PANEL
-IOReturn modeFunction(unsigned mode);                       // Sm8750DpuFlipClient.h
+IOReturn modeFunction(unsigned mode, Sm8750DpuFlipRequest *held = nullptr, uintptr_t handoff = 0);   // Sm8750DpuFlipClient.h
 IOReturn steadyFunction(bool on);                           // Sm8750DpuSteady.h
 #endif
 #if SM8750_DPU_EXTERNAL

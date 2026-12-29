@@ -28,4 +28,28 @@ inline RowSlice sliceAt(int32_t y0, int32_t y1, unsigned workers, unsigned index
     return {static_cast<int32_t>(start), static_cast<int32_t>(start + height)};
 }
 
+struct ByteSlice {
+    uint64_t offset = 0, length = 0;
+};
+
+// Partition [0, totalBytes) into align-bounded slices so workers never share a cache line.
+inline unsigned byteSliceCount(uint64_t totalBytes, uint64_t align, unsigned workers)
+{
+    if (!totalBytes) return 0;
+    const uint64_t blocks = 1 + (totalBytes - 1) / align;
+    return workers < blocks ? workers : static_cast<unsigned>(blocks);
+}
+
+inline ByteSlice byteSliceAt(uint64_t totalBytes, uint64_t align, unsigned workers, unsigned index)
+{
+    const unsigned count = byteSliceCount(totalBytes, align, workers);
+    if (!count || index >= count) return {totalBytes, 0};
+    const uint64_t blocks = 1 + (totalBytes - 1) / align;
+    const uint64_t base = blocks / count, extra = blocks % count;
+    const uint64_t start = (index * base + (index < extra ? index : extra)) * align;
+    const uint64_t endBlock = (index + 1) * base + (index + 1 < extra ? index + 1 : extra);
+    const uint64_t end = endBlock <= totalBytes / align ? endBlock * align : totalBytes;
+    return {start, end > start ? end - start : 0};
+}
+
 } // namespace gopcopy
