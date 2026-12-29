@@ -81,6 +81,20 @@ struct KeyState {
     }
 };
 
+// True when a report carries any nonzero byte past its leading report ID.
+inline bool reportActive(const uint8_t *data, unsigned length) {
+    for (unsigned i = 1; i < length; ++i)
+        if (data[i]) return true;
+    return false;
+}
+
+// Invoke boost() before send() only for reports with active payload bytes.
+template<class Boost, class Send>
+bool deliverReport(const uint8_t *data, unsigned length, Boost boost, Send send) {
+    if (reportActive(data, length)) boost();
+    return send(data, length);
+}
+
 // Each HID child has its own last accepted reports. A release can fail for
 // one report while the other has already reached the device.
 struct KeyDelivery {

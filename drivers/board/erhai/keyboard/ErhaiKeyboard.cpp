@@ -568,15 +568,18 @@ void counts() {
     }
 }
 bool deliverKey(const uint8_t *data,unsigned length) {
-    sm8750_cpu_input_boost();
-    sm8750_gpu_input_boost();
-    sm8750_display_input();
-    auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
-    if(sent) ++session.reports;
-    else ++session.failedReports;
-    if(r)r->release();
-    return sent;
+    return erhaiwire::deliverReport(data, length, [] {
+        sm8750_cpu_input_boost();
+        sm8750_gpu_input_boost();
+        sm8750_display_input();
+    }, [](const uint8_t *bytes, unsigned n) {
+        auto *r=IOBufferMemoryDescriptor::withBytes(bytes,n,kIODirectionNone);
+        bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+        if(sent) ++session.reports;
+        else ++session.failedReports;
+        if(r)r->release();
+        return sent;
+    });
 }
 
 // The UART worker owns both snapshots and the preallocated input descriptor.

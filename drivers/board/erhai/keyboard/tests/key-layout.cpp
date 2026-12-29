@@ -268,5 +268,116 @@ int main() {
         bleMedia(0,0);
         assert(keys(ble({1,0,0,0,0,0,0,0,0}),0,{}));
     }
+    // Only reports carrying an active byte past the leading report ID byte
+    // invoke the boost callback in erhaiwire::deliverReport().
+    {
+        const uint8_t emptyKeys[9]={5,0,0,0,0,0,0,0,0};
+        const uint8_t modOnly[9]={5,0x08,0,0,0,0,0,0,0};
+        const uint8_t fnOnly[9]={5,0,1,0,0,0,0,0,0};
+        const uint8_t keyA[9]={5,0,0,0x04,0,0,0,0,0};
+        const uint8_t emptyMedia[5]={6,0,0,0,0};
+        const uint8_t mediaSlot0[5]={6,0xe9,0,0,0};
+        const uint8_t mediaSlot1[5]={6,0,0,0x70,0};
+        assert(!erhaiwire::reportActive(emptyKeys,0));
+        assert(!erhaiwire::reportActive(emptyKeys,1));
+        assert(!erhaiwire::reportActive(emptyKeys,sizeof(emptyKeys)));
+        assert(erhaiwire::reportActive(modOnly,sizeof(modOnly)));
+        assert(erhaiwire::reportActive(fnOnly,sizeof(fnOnly)));
+        assert(erhaiwire::reportActive(keyA,sizeof(keyA)));
+        assert(!erhaiwire::reportActive(emptyMedia,sizeof(emptyMedia)));
+        assert(erhaiwire::reportActive(mediaSlot0,sizeof(mediaSlot0)));
+        assert(erhaiwire::reportActive(mediaSlot1,sizeof(mediaSlot1)));
+
+        KeyState s{};
+        erhaiwire::KeyDelivery child{};
+        unsigned delivered=0, boosts=0;
+        auto publish=[&](const Out &now, unsigned rejectMask=0) {
+            delivered=0;
+            child.publish(now.keys,now.usage,[&](const uint8_t *data, unsigned n) {
+                return erhaiwire::deliverReport(data, n, [&] { ++boosts; },
+                    [&](const uint8_t *bytes, unsigned len) {
+                        assert((bytes[0]==5 && len==9) || (bytes[0]==6 && len==5));
+                        const unsigned bit=1u<<(bytes[0]-5);
+                        delivered|=bit;
+                        return !(rejectMask&bit);
+                    });
+            });
+        };
+
+        // Initial empty sync differs from zero-initialized cache (report IDs 5 and 6)
+        // and must deliver both reports without boosting.
+        Out o{}; s.reports(o.keys,o.usage);
+        publish(o);
+        assert(delivered==3 && boosts==0);
+
+        // Press A -> boost; full release -> delivered without boost.
+        publish(boot(s,0,{0x04}));
+        assert(delivered==1 && boosts==1);
+        publish(boot(s,0,{}));
+        assert(delivered==1 && boosts==1);
+
+        // Partial release within the keyboard report (Shift+A -> Shift only) stays active and boosts.
+        publish(boot(s,0x02,{0x04}));
+        assert(delivered==1 && boosts==2);
+        publish(boot(s,0x02,{}));
+        assert(delivered==1 && boosts==3);
+        publish(boot(s,0,{}));
+        assert(delivered==1 && boosts==3);
+
+        // Consumer press boosts; release does not.
+        publish(media(s,0xe9));
+        assert(delivered==2 && boosts==4);
+        publish(media(s,0));
+        assert(delivered==2 && boosts==4);
+
+        // Cross-report gating is per report: releasing Consumer while Shift is held
+        // does not boost on the empty Consumer report, and vice versa.
+        publish(boot(s,0x02,{}));
+        assert(delivered==1 && boosts==5);
+        publish(media(s,0xe9));
+        assert(delivered==2 && boosts==6);
+        publish(media(s,0));
+        assert(delivered==2 && boosts==6);
+        publish(media(s,0xe9));
+        assert(delivered==2 && boosts==7);
+        publish(boot(s,0,{}));
+        assert(delivered==1 && boosts==7);
+        publish(media(s,0));
+        assert(delivered==2 && boosts==7);
+
+        // Lid-close release while keyboard and consumer keys are held must not boost.
+        publish(boot(s,0,{0x04}));
+        publish(media(s,0xe9));
+        assert(boosts==9);
+        s.release();
+        s.reports(o.keys,o.usage);
+        // Failed release followed by retry: neither attempt boosts.
+        publish(o,3);
+        assert(delivered==3 && boosts==9);
+        publish(o);
+        assert(delivered==3 && boosts==9);
+
+        // Detached BLE cover keyboard and consumer press/release follow the same rule.
+        const uint8_t bleKeyDown[9]={1,0,0,0x04,0,0,0,0,0};
+        const uint8_t bleKeyUp[9]={1,0,0,0,0,0,0,0,0};
+        const uint8_t bleMediaDown[3]={2,0x40,0};
+        const uint8_t bleMediaUp[3]={2,0,0};
+        assert(erhaible::applyKeys(s,bleKeyDown));
+        s.reports(o.keys,o.usage);
+        publish(o);
+        assert(delivered==1 && boosts==10);
+        assert(erhaible::applyKeys(s,bleKeyUp));
+        s.reports(o.keys,o.usage);
+        publish(o);
+        assert(delivered==1 && boosts==10);
+        assert(erhaible::applyKeys(s,bleMediaDown));
+        s.reports(o.keys,o.usage);
+        publish(o);
+        assert(delivered==2 && boosts==11);
+        assert(erhaible::applyKeys(s,bleMediaUp));
+        s.reports(o.keys,o.usage);
+        publish(o);
+        assert(delivered==2 && boosts==11);
+    }
     puts("key-layout: ok");
 }
