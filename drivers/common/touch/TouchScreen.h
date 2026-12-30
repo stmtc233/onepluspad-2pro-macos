@@ -10,6 +10,7 @@
 #include <IOKit/hid/IOHIDDevice.h>
 #include "TouchDisplaySync.h"
 #include "TouchNative.h"
+#include "TouchPacer.h"
 #include "TouchScreenHid.h"
 
 // Standard HID Digitizer / Touch Screen (TouchScreenHid.h) for macOS 27.3's direct-touch stack.
@@ -40,6 +41,7 @@ struct TouchScreen {
     IONotifier *eventPublished = nullptr;
     IOLock *lock = nullptr;   // device, eventService and uuid
     NativeRouter router{};
+    TouchPacer pacer{};
     volatile uint32_t sent = 0, errors = 0, dropped = 0;
     // What the event service says of itself, -1 where it does not.
     const char *volatile eventDriver = "none";
@@ -54,6 +56,10 @@ struct TouchScreen {
     bool adopt(IOService *service);
     bool sync(IOService *owner);
     bool update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height);
+    bool updatePaced(const NativeContact *contacts, unsigned count, int32_t width, int32_t height,
+                     uint64_t sampleAbs, uint64_t nowNs, uint32_t refreshMhz);
+    bool flushPaced(uint64_t nowNs, uint32_t refreshMhz);
+    uint32_t pacerWaitMs(uint64_t nowNs, uint32_t refreshMhz, uint32_t maxWaitMs) const;
     bool cancel();
     bool hold(unsigned count);
     // A display's UUID, true: the driver's thread must call sync().
@@ -62,6 +68,7 @@ struct TouchScreen {
 private:
     bool publish(IOService *owner, const char *text);
     bool deliver(const NativeOut &out);
+    bool deliverPaced(const PacerOut &out);
 };
 
 }  // namespace sm8750touch

@@ -45,6 +45,7 @@ void TouchScreen::close() {
         old->terminate(kIOServiceSynchronous);
         old->release();
     }
+    pacer.reset();
     OSSafeReleaseNULL(report);
     if (lock) { IOLockFree(lock); lock = nullptr; }
 }
@@ -106,6 +107,7 @@ bool TouchScreen::publish(IOService *owner, const char *text) {
     }
     s->registerService();
     nativeReset(router);
+    pacer.reset();
     IOLockLock(lock);
     device = s;
     IOLockUnlock(lock);
@@ -143,6 +145,22 @@ bool TouchScreen::deliver(const NativeOut &out) {
     return out.noteCount != 0;
 }
 
+bool TouchScreen::deliverPaced(const PacerOut &out) {
+    for (unsigned i = 0; i < out.count; ++i) {
+        memcpy(report->getBytesNoCopy(), out.report[i], kScreenReportBytes);
+        const IOReturn rc = out.tsAbs[i] ? device->handleReportWithTime(out.tsAbs[i], report)
+                                         : device->handleReport(report);
+        if (rc == kIOReturnOffline) {
+            __atomic_add_fetch(&dropped, 1u, __ATOMIC_RELAXED);
+            continue;
+        }
+        __atomic_add_fetch(&sent, 1u, __ATOMIC_RELAXED);
+        if (rc != kIOReturnSuccess && __atomic_add_fetch(&errors, 1u, __ATOMIC_RELAXED) <= 5)
+            IOLog("%s: native handleReport %#x\n", driver, rc);
+    }
+    return out.count != 0;
+}
+
 bool TouchScreen::update(const NativeContact *contacts, unsigned count, int32_t width, int32_t height) {
     if (!device) return false;
     NativeOut out;
@@ -150,8 +168,31 @@ bool TouchScreen::update(const NativeContact *contacts, unsigned count, int32_t 
     return deliver(out);
 }
 
+bool TouchScreen::updatePaced(const NativeContact *contacts, unsigned count, int32_t width, int32_t height,
+                              uint64_t sampleAbs, uint64_t nowNs, uint32_t refreshMhz) {
+    if (!device) return false;
+    NativeOut out;
+    nativeUpdate(router, contacts, count, width, height, out);
+    PacerOut paced;
+    pacer.accept(out, sampleAbs, nowNs, refreshMhz, paced);
+    deliverPaced(paced);
+    return out.noteCount != 0;
+}
+
+bool TouchScreen::flushPaced(uint64_t nowNs, uint32_t refreshMhz) {
+    if (!device) return false;
+    PacerOut paced;
+    pacer.flush(nowNs, refreshMhz, paced);
+    return deliverPaced(paced);
+}
+
+uint32_t TouchScreen::pacerWaitMs(uint64_t nowNs, uint32_t refreshMhz, uint32_t maxWaitMs) const {
+    return pacer.waitMs(nowNs, refreshMhz, maxWaitMs);
+}
+
 bool TouchScreen::cancel() {
     if (!device) return false;
+    pacer.reset();
     NativeOut out;
     nativeCancel(router, out);
     return deliver(out);
@@ -159,6 +200,7 @@ bool TouchScreen::cancel() {
 
 bool TouchScreen::hold(unsigned count) {
     if (!device) return false;
+    pacer.reset();
     NativeOut out;
     nativeHold(router, count, out);
     return deliver(out);

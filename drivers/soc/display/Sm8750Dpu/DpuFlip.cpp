@@ -629,6 +629,13 @@ IOLock *flipTransactionLock()
   return lock;
 }
 
+volatile uint32_t gPanelRefreshMhz = 0;
+
+void flipSetRefreshMhz(uint32_t milliHz)
+{
+  if (milliHz) __atomic_store_n(&gPanelRefreshMhz, milliHz, __ATOMIC_RELEASE);
+}
+
 uint32_t flipRefresh() { return gFlipper.refresh(); }
 
 #if !SM8750_DPU_COMMAND_PANEL
@@ -661,7 +668,10 @@ const char *takeMode()
     TimingIo io;
     gFlipper.hold();
     const char *why = timing::change(io, unsigned(gFlipper.path.ctl), from, to);
-    if (!why) gOwner->setProperty("sm8750-dpu-refresh-mhz", to.hz * 1000ull, 64);
+    if (!why) {
+      flipSetRefreshMhz(uint32_t(to.hz * 1000u));
+      gOwner->setProperty("sm8750-dpu-refresh-mhz", to.hz * 1000ull, 64);
+    }
     gFlipper.vsyncOff();
     note("panel: %u Hz -> %u Hz: %s", from.hz, to.hz, why ? why : "done");
     return why;
@@ -980,6 +990,11 @@ extern "C" void sm8750_display_input(void)
   gHw.withIntrLock([&] {
     if (irqLive && panelServing() && gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
   });
+}
+
+extern "C" uint32_t sm8750_display_refresh_mhz(void)
+{
+  return __atomic_load_n(&gPanelRefreshMhz, __ATOMIC_ACQUIRE);
 }
 
 namespace {

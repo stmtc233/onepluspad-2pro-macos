@@ -51,7 +51,8 @@ bool displayPowered();           // for its holder: false for good after a wake 
 
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
-uint32_t flipRefresh();   // Hz, of the mode the panel was last set to
+uint32_t flipRefresh();             // Hz, of the mode the panel was last set to
+void flipSetRefreshMhz(uint32_t milliHz);   // updates the lock-free milli-Hz cache for input pacing
 
 // The panel worker calls these as a pair after the flip ladder has finished.
 void flipPanelBegin();

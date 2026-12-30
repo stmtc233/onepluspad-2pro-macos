@@ -51,6 +51,7 @@ using namespace sm8750touch;
 extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
 extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
+extern "C" uint32_t sm8750_display_refresh_mhz(void);   // live panel refresh rate in milli-Hz (Sm8750Dpu)
 
 static_assert(erhai::height == sm8750touchboard::panel_width && erhai::width == sm8750touchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -314,7 +315,7 @@ class ErhaiTouchHID : public IOService {
     }
     static bool eventServicePublished(void *target, void *, IOService *service, IONotifier *);
     void publishNativeProps();
-    void processContacts(const InjectPoint *pts, unsigned count);
+    void processContacts(const InjectPoint *pts, unsigned count, bool paced = true);
     void cancelAllTouches();
     void playInject();
     void kickWorker() {
@@ -482,7 +483,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
-             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u",
+             "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u "
+             "coalesced=%u moveus=%u",
              published ? 1u : 0u, screen.eventDriver, screen.displayIntegrated, screen.builtIn, screen.collection,
              screen.usagePage, screen.usage, uuid[0] ? uuid : "none", screen.uuidOnService,
              screen.router.reports,
@@ -500,7 +502,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
              __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
              __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
-             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost);
+             __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost,
+             screen.pacer.coalesced, screen.pacer.lastPeriodUs);
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -529,7 +532,7 @@ void ErhaiTouchHID::cancelAllTouches() {
     if (screen.cancel()) publishNativeProps();
 }
 
-void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
+void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count, bool paced) {
     unsigned mask = 0;
     NativeContact nc[10];
     unsigned outCount = 0;
@@ -545,7 +548,16 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         return;
     }
     if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
-    if (screen.update(nc, outCount, height, width)) publishNativeProps();
+    bool changed = false;
+    if (paced) {
+        const uint64_t sampleAbs = mach_absolute_time();
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(sampleAbs, &nowNs);
+        changed = screen.updatePaced(nc, outCount, height, width, sampleAbs, nowNs, sm8750_display_refresh_mhz());
+    } else {
+        changed = screen.update(nc, outCount, height, width);
+    }
+    if (changed) publishNativeProps();
 }
 
 void ErhaiTouchHID::playInject() {
@@ -597,7 +609,7 @@ void ErhaiTouchHID::playInject() {
                      {uint8_t(pts[j].pressure ? kTip : 0), pts[j].pressure, 0, 0}});
         }
         if (penRange.expire(nowMs())) releasePen();
-        processContacts(pts, fingers);
+        processContacts(pts, fingers, false);
         ++frames;
         if (t >= sc.totalMs) break;
         // Pace synthetic keyframes to script timestamps (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
@@ -608,7 +620,7 @@ void ErhaiTouchHID::playInject() {
     for (unsigned k = 0; k < 4 && (contactsDown || !nativeIdle(screen.router)); ++k) {
         if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
         IOSleep(injectPeriodMs);
-        processContacts(nullptr, 0);
+        processContacts(nullptr, 0, false);
         ++frames;
     }
     ++injectPlayed;
@@ -873,7 +885,14 @@ uint32_t ErhaiTouchHID::serviceStep() {
         setProperty("TouchIrqLive", irqPin.live());
         setProperty("TouchIrqArmed", irqHwArmed());
     }
-    return penRange.waitMs(nowMs(), waitMs);
+    const uint64_t nowAbs = mach_absolute_time();
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    const uint32_t refreshMhz = sm8750_display_refresh_mhz();
+    if (!wakeState.asleep()) screen.flushPaced(nowNs, refreshMhz);
+    const uint32_t penWait = penRange.waitMs(nowMs(), waitMs);
+    const uint32_t paceWait = wakeState.asleep() ? waitMs : screen.pacerWaitMs(nowNs, refreshMhz, waitMs);
+    return penWait < paceWait ? penWait : paceWait;
 }
 
 void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {

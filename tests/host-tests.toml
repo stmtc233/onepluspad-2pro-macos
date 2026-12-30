@@ -147,6 +147,15 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "touch-pacer"
+paths = ["drivers/common/touch/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/common/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/touch drivers/common/touch/tests/pacer.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "touch-spi-timing"
 paths = ["drivers/common/touch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/touch drivers/common/touch/tests/spi-timing.cpp -o $OUT/t && $OUT/t"

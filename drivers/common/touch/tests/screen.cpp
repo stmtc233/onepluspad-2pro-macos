@@ -98,6 +98,24 @@ int main() {
         next.setProvider(&interface);
         CHECK(s.adopt(&next) && s.eventService == &next && event.retainCount() == 1 && text(&next, "displayUUID") == kSecond);
 
+        // Paced updates preserve original timestamps and flush pending moves before lift.
+        CHECK(s.update(nullptr, 0, 100, 100));
+        s.pacer.reset();
+        const size_t pacedBase = host_hid::reports.size();
+        const NativeContact down{3, false, 0, 99};
+        const NativeContact moved{3, false, 50, 50};
+        CHECK(s.updatePaced(&down, 1, 100, 100, 101, 10000000ULL, 90000));
+        CHECK(!s.updatePaced(&moved, 1, 100, 100, 202, 12000000ULL, 90000));
+        CHECK(host_hid::reports.size() == pacedBase + 1 && host_hid::reportTimes[pacedBase] == 101);
+        CHECK(s.pacerWaitMs(12000000ULL, 90000, 60000) <= 9);
+        CHECK(s.flushPaced(20000000ULL, 90000));
+        CHECK(host_hid::reports.size() == pacedBase + 2 && host_hid::reportTimes[pacedBase + 1] == 202);
+        CHECK(!s.updatePaced(&down, 1, 100, 100, 303, 22000000ULL, 90000));
+        CHECK(s.updatePaced(nullptr, 0, 100, 100, 404, 24000000ULL, 90000));
+        CHECK(host_hid::reports.size() == pacedBase + 4);
+        CHECK(host_hid::reportTimes[pacedBase + 2] == 303 && host_hid::reportTimes[pacedBase + 3] == 404);
+        CHECK(s.update(&tap, 1, 100, 100));
+
         // Closing under a finger cancels it before the screen goes.
         const size_t before = host_hid::reports.size();
         s.close();
