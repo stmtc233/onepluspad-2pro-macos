@@ -157,6 +157,15 @@ paths = ["drivers/board/erhai/touch/", "drivers/common/touch/"]
 run = "cc -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/touch -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/protocol.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "touch-spi4-dma"
+paths = ["drivers/board/erhai/touch/", "drivers/common/geni/", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]
+run = '''
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wframe-larger-than=2048 -Idrivers/board/erhai/touch -Idrivers/common/touch -c drivers/board/erhai/touch/tests/spi4-dma.cpp -o "$OUT/frame.o"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/touch drivers/board/erhai/touch/tests/spi4-dma.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "erhai-backlight"
 paths = ["drivers/board/erhai/backlight/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
