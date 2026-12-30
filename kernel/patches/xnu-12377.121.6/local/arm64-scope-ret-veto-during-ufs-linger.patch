@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: stmtc233 <69023595+stmtc233@users.noreply.github.com>
+Subject: [PATCH] arm64: scope the retention veto during UFS linger
+
+Keep the boot cluster and every shared idle state under the strictest
+hold. Publish both minima together so an idle choice uses one snapshot.
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+
+diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+index 2f09ca7..9c2a993 100644
+--- a/osfmk/arm64/sm8750_pm.c
++++ b/osfmk/arm64/sm8750_pm.c
+@@ -136,6 +136,7 @@ sm8750_counter(void)
+ struct sm8750_idle_cpu {
+ 	const struct sm8750_pm_state *table;
+ 	uint32_t cluster_mask;                  /* the CPUs of this CPU's cluster */
++	bool outside_boot_cluster;
+ 	uint64_t residency_abs[SM8750_IDLE_LEVELS];
+ 	uint64_t entries[SM8750_IDLE_LEVELS];
+ 	uint64_t ticks[SM8750_IDLE_LEVELS];      /* time in the state, counter ticks */
+@@ -165,9 +166,8 @@ static bool sm8750_osi_wanted;              /* a domain state is allowed and the
+ static bool sm8750_osi;                     /* OS-initiated mode in force */
+ 
+ /* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */
+-#define SM8750_LATENCY_SLOTS     8
+-static uint32_t sm8750_latency_slot[SM8750_LATENCY_SLOTS];
+-static _Atomic uint32_t sm8750_latency_us = UINT32_MAX;
++static struct sm8750_pm_hold sm8750_latency_slot[SM8750_LATENCY_SLOTS];
++static _Atomic uint64_t sm8750_latency_us = UINT64_MAX;
+ static SIMPLE_LOCK_DECLARE(sm8750_latency_lock, 0);
+ 
+ /* What PSCI and Gunyah said at boot. */
+@@ -1031,12 +1031,14 @@ sm8750_idle_cpu_setup(cpu_data_t *cdp, struct sm8750_idle_cpu *pc)
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+ 	const ml_topology_info_t *t = ml_get_topology_info();
++	const unsigned boot = ml_get_boot_cpu_number();
+ 	pc->cluster_mask = 0;
+ 	for (unsigned i = 0; i < t->num_cpus; i++) {
+ 		if (t->cpus[i].cluster_id == cdp->cpu_cluster_id && t->cpus[i].cpu_id < MAX_CPUS) {
+ 			pc->cluster_mask |= 1u << t->cpus[i].cpu_id;
+ 		}
+ 	}
++	pc->outside_boot_cluster = sm8750_pm_outside_boot(pc->cluster_mask, sm8750_all_mask, boot);
+ 	pc->ready = true;
+ }
+ 
+@@ -1060,11 +1062,12 @@ sm8750_domain_until(uint32_t mask)
+ static int
+ sm8750_idle_pick(struct sm8750_idle_cpu *pc, int cpu, int max, uint64_t now, uint64_t until, uint32_t *param)
+ {
++	const uint64_t limits = os_atomic_load(&sm8750_latency_us, acquire);
+ 	struct sm8750_pm_pick p = {
+ 		.table = pc->table, .residency = pc->residency_abs, .disabled = pc->disabled, .max = max, .now = now, .until = until,
+-		.latency_us = os_atomic_load(&sm8750_latency_us, relaxed), .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
++		.latency_us = (uint32_t)limits, .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
+ 	};
+-	if (sm8750_pm_pick_cpu(&p) == 0) {
++	if (sm8750_pm_pick_ret(&p, limits, pc->outside_boot_cluster) == 0) {
+ 		return 0;
+ 	}
+ 	os_atomic_store(&sm8750_idle_until[cpu], until, relaxed);
+@@ -1149,36 +1152,41 @@ sm8750_cpuidle_latency_hold(uint32_t max_exit_us)
+ {
+ 	int handle = -1;
+ 	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
+-	uint32_t tightest = UINT32_MAX;
+ 	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
+-		if (handle < 0 && sm8750_latency_slot[i] == 0) {
+-			sm8750_latency_slot[i] = max_exit_us ? max_exit_us : 1;
++		if (sm8750_latency_slot[i].us == 0) {
++			sm8750_latency_slot[i].us = max_exit_us ? max_exit_us : 1;
+ 			handle = i;
+-		}
+-		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
+-			tightest = sm8750_latency_slot[i];
++			break;
+ 		}
+ 	}
+-	os_atomic_store(&sm8750_latency_us, tightest, release);
++	os_atomic_store(&sm8750_latency_us, sm8750_pm_limits(sm8750_latency_slot), release);
+ 	simple_unlock(&sm8750_latency_lock);
+ 	return handle;
+ }
+ 
+ void
+-sm8750_cpuidle_latency_release(int handle)
++sm8750_cpuidle_latency_boot_ret(int handle, bool boot_only)
+ {
+ 	if (handle < 0 || handle >= SM8750_LATENCY_SLOTS) {
+ 		return;
+ 	}
+ 	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
+-	sm8750_latency_slot[handle] = 0;
+-	uint32_t tightest = UINT32_MAX;
+-	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
+-		if (sm8750_latency_slot[i] != 0 && sm8750_latency_slot[i] < tightest) {
+-			tightest = sm8750_latency_slot[i];
+-		}
++	if (sm8750_latency_slot[handle].us) {
++		sm8750_latency_slot[handle].boot_only = boot_only;
++		os_atomic_store(&sm8750_latency_us, sm8750_pm_limits(sm8750_latency_slot), release);
+ 	}
+-	os_atomic_store(&sm8750_latency_us, tightest, release);
++	simple_unlock(&sm8750_latency_lock);
++}
++
++void
++sm8750_cpuidle_latency_release(int handle)
++{
++	if (handle < 0 || handle >= SM8750_LATENCY_SLOTS) {
++		return;
++	}
++	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
++	sm8750_latency_slot[handle] = (struct sm8750_pm_hold){0};
++	os_atomic_store(&sm8750_latency_us, sm8750_pm_limits(sm8750_latency_slot), release);
+ 	simple_unlock(&sm8750_latency_lock);
+ }
+ 
+@@ -1216,7 +1224,7 @@ sm8750_cpuidle_format(char *buf, size_t len)
+ {
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode, latency limit %u us; psci version %#llx, CPU_SUSPEND "
+ 	    "features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
+-	    "platform-coordinated", os_atomic_load(&sm8750_latency_us, relaxed),
++	    "platform-coordinated", (uint32_t)os_atomic_load(&sm8750_latency_us, relaxed),
+ 	    sm8750_psci_version, sm8750_psci_suspend_features);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();
+ 	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
+@@ -3153,6 +3161,11 @@ sm8750_cpuidle_latency_hold(uint32_t max_exit_us __unused)
+ 	return -1;
+ }
+ 
++void
++sm8750_cpuidle_latency_boot_ret(int handle __unused, bool boot_only __unused)
++{
++}
++
+ void
+ sm8750_cpuidle_latency_release(int handle __unused)
+ {
+diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
+index 30595f0..9cb9824 100644
+--- a/osfmk/arm64/sm8750_pm.h
++++ b/osfmk/arm64/sm8750_pm.h
+@@ -48,6 +48,8 @@ int sm8750_cpuidle_set_level(int level);
+  * taken. Thread or interrupt context; cheap. Native kexts link it by name (the KC builder resolves kernel symbols).
+  */
+ int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
++/* Narrow this live hold for CPU retention only. Domain idle still observes every hold. */
++void sm8750_cpuidle_latency_boot_ret(int handle, bool boot_only);
+ void sm8750_cpuidle_latency_release(int handle);
+ 
+ /* sm8750-sleep=1. machdep.sm8750_sleep (string). */
+diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+index d9ebf66..4914341 100644
+--- a/osfmk/arm64/sm8750_pm_policy.h
++++ b/osfmk/arm64/sm8750_pm_policy.h
+@@ -70,6 +70,48 @@ sm8750_pm_pick_cpu(const struct sm8750_pm_pick *p)
+ 	       p->table[1].exit_us <= p->latency_us ? 1 : 0;
+ }
+ 
++#define SM8750_LATENCY_SLOTS 8
++struct sm8750_pm_hold {
++	uint32_t us;
++	bool boot_only;
++};
++
++/* One snapshot: all holds in the low word, the subset covering remote RET in the high word. */
++static inline uint64_t
++sm8750_pm_limits(const struct sm8750_pm_hold *holds)
++{
++	uint32_t all = UINT32_MAX, remote = UINT32_MAX;
++	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
++		if (!holds[i].us) {
++			continue;
++		}
++		if (holds[i].us < all) {
++			all = holds[i].us;
++		}
++		if (!holds[i].boot_only && holds[i].us < remote) {
++			remote = holds[i].us;
++		}
++	}
++	return ((uint64_t)remote << 32) | all;
++}
++
++static inline bool
++sm8750_pm_outside_boot(uint32_t cluster, uint32_t all, unsigned boot)
++{
++	return cluster && boot < 32 && (all & (1u << boot)) && !(cluster & (1u << boot));
++}
++
++/* A new command can restore the veto but cannot recall an already sleeping CPU.
++ * Never relax CL5 or SS3 for the gap between requests. */
++static inline int
++sm8750_pm_pick_ret(struct sm8750_pm_pick *p, uint64_t limits, bool outside_boot)
++{
++	p->latency_us = outside_boot ? (uint32_t)(limits >> 32) : (uint32_t)limits;
++	int level = sm8750_pm_pick_cpu(p);
++	p->latency_us = (uint32_t)limits;
++	return level;
++}
++
+ /* With the CPU state chosen: the deepest domain level (1..3) and its param, as Linux's OSI domain idle sends it (the domain's
+  * param in place of the CPU's): a cluster's only when this CPU completes it, the system's only when all CPUs are idle. */
+ static inline int

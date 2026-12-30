@@ -36,7 +36,7 @@
 #include <stdarg.h>
 #include <LogLine.h>
 #include <Sm8750Bandwidth.h>
-#include <Sm8750CpuQos.h>
+#include "UfsRetention.h"
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Erhai.h"
 #include "../../../boot/guard/boot_guard.h"
@@ -51,6 +51,7 @@
 extern "C" {
 int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
 void sm8750_cpuidle_latency_release (int handle);
+void sm8750_cpuidle_latency_boot_ret (int handle, bool bootOnly);
 void sm8750_cpu_storage_boost (bool busy);
 void sm8750_cpu_storage_submit (void);
 }
@@ -444,6 +445,7 @@ struct XnuCpuQosPort {
     }
     return handle;
   }
+  void bootRet (int handle, bool only) { sm8750_cpuidle_latency_boot_ret (handle, only); }
   void release (int handle) {
     sm8750_cpu_storage_boost (false);
     sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, 0);
@@ -468,12 +470,12 @@ static void hostCpuQosTimerFn (thread_call_param_t, thread_call_param_t)
 static void hostCpuQosBegin (void)
 {
   if (!gCpuQosLock) return;
-  sm8750CpuQosBegin (gCpuQosPort, gCpuQos);
+  ufsCpuQosBegin (gCpuQosPort, gCpuQos);
   if (__atomic_load_n (&gCpuQos.handle, __ATOMIC_ACQUIRE) >= 0) sm8750_cpu_storage_submit ();
 }
 static void hostCpuQosEnd (void)
 {
-  if (gCpuQosLock) sm8750CpuQosEnd (gCpuQosPort, gCpuQos);
+  if (gCpuQosLock) ufsCpuQosEnd (gCpuQosPort, gCpuQos);
 }
 static void hostCpuQosQuiesce (void)
 {

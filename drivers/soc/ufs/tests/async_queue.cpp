@@ -10,7 +10,7 @@
 //   6. Fatal controller interrupt handling (IE masked, fatal IS preserved, finished commands completed, the rest requeued)
 //   7. CPU exit-latency QoS hold/linger/quiesce/resume state machine
 #include "../UfsAsyncQueue.h"
-#include "Sm8750CpuQos.h"
+#include "../UfsRetention.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -688,6 +688,12 @@ struct FakeQosPort {
   int nextHandle = 1;
   int activeHandle = -1;
   uint32_t lastLimit = 0;
+  bool bootOnly = false;
+  void bootRet (int handle, bool only)
+  {
+    assert (locked && handle == activeHandle && bootOnly != only);
+    bootOnly = only;
+  }
   unsigned holdCalls = 0;
   unsigned releaseCalls = 0;
   unsigned lockCalls = 0;
@@ -708,6 +714,7 @@ struct FakeQosPort {
   void release (int handle)
   {
     assert (locked && handle == activeHandle);
+    bootOnly = false;
     ++releaseCalls;
     activeHandle = -1;
   }
@@ -929,6 +936,75 @@ static void testCpuQosLifecycle ()
   assert (port.activeHandle < 0);
 }
 
+static void testCpuQosScopeRace ()
+{
+  struct Port : FakeQosPort {
+    std::mutex mu;
+    std::atomic<bool> scoped { false };
+    void arm (uint64_t us) { std::lock_guard<std::mutex> guard (mu); FakeQosPort::arm (us); }
+    void lock () { mu.lock (); FakeQosPort::lock (); }
+    void unlock () { FakeQosPort::unlock (); mu.unlock (); }
+    void bootRet (int handle, bool only)
+    {
+      FakeQosPort::bootRet (handle, only);
+      scoped = only;
+      if (!only) std::this_thread::yield ();
+    }
+  } port;
+  Sm8750CpuQos q;
+  auto run = [&] {
+    for (unsigned i = 0; i < 5000; ++i) {
+      ufsCpuQosBegin (port, q);
+      assert (!port.scoped.load ());
+      ufsCpuQosEnd (port, q);
+    }
+  };
+  std::thread a (run), b (run);
+  a.join ();
+  b.join ();
+  assert (!q.inflight && port.scoped && port.holdCalls == 1 && port.armCalls == 1);
+  ufsCpuQosBegin (port, q);
+  port.nowUs += kSm8750CpuQosLingerUs;
+  sm8750CpuQosTimer (port, q);
+  assert (!port.scoped && !q.armed && port.releaseCalls == 0);
+  ufsCpuQosEnd (port, q);
+  assert (port.scoped && q.armed && port.armCalls == 2);
+  sm8750CpuQosQuiesce (port, q);
+  assert (port.activeHandle < 0 && !q.armed);
+}
+
+static void testUfsRetentionLifecycle ()
+{
+  FakeQosPort port;
+  Sm8750CpuQos q;
+  ufsCpuQosBegin (port, q);
+  const unsigned locks = port.lockCalls;
+  ufsCpuQosBegin (port, q);
+  assert (port.lockCalls == locks);
+  ufsCpuQosEnd (port, q);
+  assert (!port.bootOnly && !q.armed);
+  ufsCpuQosEnd (port, q);
+  assert (port.bootOnly && q.armed);
+  port.nowUs += 4000;
+  ufsCpuQosBegin (port, q);
+  assert (!port.bootOnly && port.holdCalls == 1);
+  ufsCpuQosEnd (port, q);
+  port.nowUs += 6000;
+  sm8750CpuQosTimer (port, q);
+  assert (port.bootOnly && port.lastDelayUs == 4000);
+  port.nowUs += 4000;
+  sm8750CpuQosTimer (port, q);
+  assert (!port.bootOnly && port.releaseCalls == 1 && !q.armed);
+  sm8750CpuQosQuiesce (port, q);
+  ufsCpuQosBegin (port, q);
+  assert (port.activeHandle < 0);
+  sm8750CpuQosResume (port, q);
+  assert (port.activeHandle >= 0 && !port.bootOnly);
+  ufsCpuQosEnd (port, q);
+  sm8750CpuQosQuiesce (port, q);
+  assert (port.activeHandle < 0 && !port.bootOnly);
+}
+
 // The virtual machine driver does not drain before a sleep: the last end may overlap quiesce or resume.
 struct RacingQosPort {
   std::atomic<int> active { -1 };
@@ -1068,6 +1144,8 @@ int main ()
     assert (!liveRec.called);
   }
   testCpuQosLifecycle ();
+  testUfsRetentionLifecycle ();
+  testCpuQosScopeRace ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

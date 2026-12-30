@@ -118,3 +118,4 @@ local/vm-contiguous-pages-for-a-memory-entry.patch
 local/sched-tell-whether-every-runnable-thread-has-a-CPU.patch
 local/console-go-on-from-the-boot-loader-s-progress-bar.patch
 local/vm-link-the-kernel-at-the-bottom-of-its-address-space.patch
+local/arm64-scope-ret-veto-during-ufs-linger.patch
