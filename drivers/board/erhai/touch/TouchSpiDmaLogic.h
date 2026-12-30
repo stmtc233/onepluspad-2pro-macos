@@ -134,6 +134,32 @@ struct SpiReadStats {
     }
 };
 
+// 07a: tracks whether NT36536 remains on NT36536_REPORT's page across consecutive reads.
+// Single-writer on the touch worker; counters use atomic relaxed accesses for concurrent sysctl reads.
+struct ReportPageCache {
+    bool valid = false;
+    uint64_t hits = 0, misses = 0;
+    uint32_t resyncs = 0;
+    void invalidate() { valid = false; }
+    bool shouldSelect() {
+        if (valid) {
+            __atomic_store_n(&hits, __atomic_load_n(&hits, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+            return false;
+        }
+        __atomic_store_n(&misses, __atomic_load_n(&misses, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    void markSelected() { valid = true; }
+    void onBadChecksum(bool usedCache) {
+        valid = false;
+        if (usedCache)
+            __atomic_store_n(&resyncs, __atomic_load_n(&resyncs, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+    }
+    uint64_t hitCount() const { return __atomic_load_n(&hits, __ATOMIC_RELAXED); }
+    uint64_t missCount() const { return __atomic_load_n(&misses, __ATOMIC_RELAXED); }
+    uint32_t resyncCount() const { return __atomic_load_n(&resyncs, __ATOMIC_RELAXED); }
+};
+
 // Reject 0xffffffff (failed read) and require the APCS vote bit when accepting HW_CTL on a hwcg branch.
 inline bool spi4BranchReady(uint32_t cbcr, bool hwcg, bool voteSet) {
     if (cbcr == 0xffffffffu) return false;

@@ -636,6 +636,33 @@ void testCustomTransportProtocol() {
     }
 }
 
+void testReportPageCache() {
+    ReportPageCache cache;
+    assert(cache.shouldSelect() && cache.missCount() == 1 && cache.hitCount() == 0 && cache.resyncCount() == 0);
+    cache.markSelected();
+    assert(!cache.shouldSelect() && cache.missCount() == 1 && cache.hitCount() == 1);
+    cache.onBadChecksum(true);
+    assert(cache.resyncCount() == 1);
+    assert(cache.shouldSelect() && cache.missCount() == 2);
+    cache.onBadChecksum(false);
+    assert(cache.resyncCount() == 1);
+    cache.markSelected();
+    cache.invalidate();
+    assert(cache.shouldSelect() && cache.missCount() == 3);
+
+    // Wire check: cached-page read emits ONE transaction (no 3B 0xff page select).
+    touch_spi spi;
+    spi.nextRx.resize(120, 0x42);
+    uint8_t out[120]{};
+    nt36536_read_cached_page(&spi, NT36536_REPORT, out, 65);
+    assert(spi.ops.size() == 1 && spi.ops[0].hasRx && spi.ops[0].tx.size() == 67 &&
+           spi.ops[0].tx[0] == 0x00 && out[64] == 0x42 && out[65] == 0);
+    spi.ops.clear();
+    nt36536_read_cached_page(&spi, NT36536_REPORT, out, 120);
+    assert(spi.ops.size() == 1 && spi.ops[0].hasRx && spi.ops[0].tx.size() == 122 &&
+           spi.ops[0].tx[0] == 0x00 && out[119] == 0x42);
+}
+
 void testStatsAndFormatting() {
     SpiReadStats st;
     st.record(65, 100);
@@ -657,7 +684,7 @@ void testStatsAndFormatting() {
                      "edges=18446744073709551615 badcsum=4294967295 pentype=2 penframes=18446744073709551615 "
                      "penrel=4294967295 penf0=4294967295 penbad=4294967295 pengap=4294967295 penlost=4294967295 "
                      "spi65=18446744073709551615/4294967295/4294967295 spi120=18446744073709551615/4294967295/4294967295 "
-                     "spierr=18446744073709551615");
+                     "spierr=18446744073709551615 page=18446744073709551615/18446744073709551615/4294967295");
     assert(n > 0 && size_t(n) < sizeof(line));
 }
 }  // namespace
@@ -669,6 +696,7 @@ int main() {
     testIrqStep();
     testSmmu();
     testCustomTransportProtocol();
+    testReportPageCache();
     testStatsAndFormatting();
     puts("touch spi4-dma: passed");
     return 0;

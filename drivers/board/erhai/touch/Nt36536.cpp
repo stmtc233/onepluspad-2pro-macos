@@ -311,6 +311,7 @@ class ErhaiTouchHID : public IOService {
     bool penKnown=false;
     uint32_t penAngle=0;
     erhaitouch::SpiReadStats spiReadStats{};
+    erhaitouch::ReportPageCache reportPage{};
     uint64_t spiErrors = 0;
     uint64_t penFrames = 0;
     uint32_t penReleases = 0, penIdFrames = 0, penBadChecksums = 0;
@@ -328,17 +329,25 @@ class ErhaiTouchHID : public IOService {
     uint32_t injectPlayed = 0, injectRefused = 0;
     char injectStatus[160] = "none";
 
+    void publishSpiProps() {
+        spiDma.publishProperties(this);
+        setProperty("TouchSpi4PageHits", reportPage.hitCount(), 64);
+        setProperty("TouchSpi4PageMisses", reportPage.missCount(), 64);
+        setProperty("TouchSpi4PageResyncs", uint64_t(reportPage.resyncCount()), 32);
+    }
     bool applyPenScan(){return applyPenScan(uint8_t(__atomic_load_n(&penWanted,__ATOMIC_ACQUIRE)));}
     bool applyPenScan(uint8_t wanted){
         if(!penKnown)__atomic_store_n(&penApplied,erhaitouch::stylus::kPenTypeOff,__ATOMIC_RELAXED);
         const uint8_t current=__atomic_load_n(&penApplied,__ATOMIC_RELAXED);
         if(current && current!=wanted)releasePen();
         // Stock nvt_enable_pen_mode sends the target 0x7f sub-command directly in one transaction.
+        reportPage.invalidate();
         spi.failed = false;
         const bool ok = erhaitouch::stylus::scanModeCommand(wanted,
             [&](uint16_t command){nt36536_write_word(&spi,NT36536_HOST_COMMAND,command,2);},
             [&](){uint8_t value = 0xff;nt36536_read(&spi,NT36536_HOST_COMMAND,&value,1);return value;},
             [](unsigned ms){IOSleep(ms);}) && !spi.failed;
+        reportPage.invalidate();
         penKnown=true;
         const uint8_t applied=ok?wanted:current;
         if(ok)__atomic_store_n(&penApplied,applied,__ATOMIC_RELAXED);
@@ -531,7 +540,7 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
              "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u pengap=%u penlost=%u "
-             "spi65=%llu/%u/%u spi120=%llu/%u/%u spierr=%llu",
+             "spi65=%llu/%u/%u spi120=%llu/%u/%u spierr=%llu page=%llu/%llu/%u",
              published ? 1u : 0u, screen.eventDriver, screen.displayIntegrated, screen.builtIn, screen.collection,
              screen.usagePage, screen.usage, uuid[0] ? uuid : "none", screen.uuidOnService,
              screen.router.reports,
@@ -552,7 +561,10 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
              __atomic_load_n(&penBadChecksums, __ATOMIC_RELAXED), penRange.longestGapMs, penRange.lost,
              (unsigned long long)s65.count, s65.meanUs(), s65.maxUs,
              (unsigned long long)s120.count, s120.meanUs(), s120.maxUs,
-             (unsigned long long)__atomic_load_n(&spiErrors, __ATOMIC_RELAXED));
+             (unsigned long long)__atomic_load_n(&spiErrors, __ATOMIC_RELAXED),
+             (unsigned long long)reportPage.hitCount(),
+             (unsigned long long)reportPage.missCount(),
+             reportPage.resyncCount());
 }
 
 void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
@@ -730,6 +742,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
     IOSleep(NT36536_SETTLE_MS);
     const uint64_t dlStartMs = nowMs();
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep()) return false;
+    reportPage.invalidate();
     spi.failed = false;
     nt36536_start start{};
     while (start.step != NT36536_STARTED) {
@@ -766,7 +779,7 @@ bool ErhaiTouchHID::download(const uint8_t *image) {
             spiDma.publishProperties(this);
             return false;
         }
-        if (!state) { penKnown = false; applyPenScan(); spiDma.publishProperties(this); return true; }
+        if (!state) { penKnown = false; applyPenScan(); reportPage.invalidate(); publishSpiProps(); return true; }
     }
     return readFailed("pen mailbox", &state, 1);
 }
@@ -776,12 +789,19 @@ bool ErhaiTouchHID::report() {
     // Touch contacts + checksum occupy bytes 0..64; read the 120-byte tail only while pen scan is active.
     const bool penActive = __atomic_load_n(&penApplied, __ATOMIC_RELAXED) != 0;
     const unsigned frameBytes = penActive ? sizeof(frame) : NT36536_TOUCH_BYTES;
+    const bool needSelect = reportPage.shouldSelect();
     spi.failed = false;
     const uint64_t t0 = mach_absolute_time();
-    nt36536_read(&spi, NT36536_REPORT, frame, frameBytes);
+    if (needSelect) {
+        nt36536_read(&spi, NT36536_REPORT, frame, frameBytes);
+        if (!spi.failed) reportPage.markSelected();
+    } else {
+        nt36536_read_cached_page(&spi, NT36536_REPORT, frame, frameBytes);
+    }
     if (spi.failed) {
+        reportPage.invalidate();
         __atomic_add_fetch(&spiErrors, 1u, __ATOMIC_RELAXED);
-        spiDma.publishProperties(this);
+        publishSpiProps();
         return false;
     }
     uint64_t ns = 0;
@@ -805,10 +825,11 @@ bool ErhaiTouchHID::report() {
             setProperty("TouchSpiRead120MeanUs", uint64_t(sB.meanUs()), 32);
             setProperty("TouchSpiRead120MaxUs", uint64_t(sB.maxUs), 32);
         }
-        spiDma.publishProperties(this);
+        publishSpiProps();
     }
     watchdogReports = nt36536_watchdog_report(frame) ? watchdogReports + 1 : 0;
     if (nt36536_recovery_report(frame) || watchdogReports >= NT36536_WATCHDOG_REPORTS) {
+        reportPage.invalidate();
         watchdogReports = 0;
         recoveryPending = true;
         releasePen();
@@ -818,6 +839,7 @@ bool ErhaiTouchHID::report() {
     // Validate the 65-byte touch half before parsing fingers or pen (yzddmr6/linux-sm8750@e87020348141
     // drivers/input/touchscreen/nt36536/nt36536.c:892-898, 1006).
     if (!nt36536_touch_checksum_ok(frame)) {
+        reportPage.onBadChecksum(!needSelect);
         ++badChecksums;
         return true;
     }
@@ -887,6 +909,7 @@ void ErhaiTouchHID::ackPendingSleep() {
 }
 
 bool ErhaiTouchHID::checkFirmwareAlive() {
+    reportPage.invalidate();
     if (spiDma.isHalted() || !spiDma.resume()) return false;
     spi.failed = false;
     uint8_t resetState = 0;
@@ -912,7 +935,7 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
     if (ok && irqPin.ok) irqPin.clear();
     recoveryPending = !ok;
     setProperty("TouchRecoveryFailed", !ok);
-    spiDma.publishProperties(this);
+    publishSpiProps();
     IOLog("ErhaiTouch: cascade firmware reload %s\n", ok ? "succeeded" : "failed");
     return ok;
 }
@@ -922,13 +945,14 @@ uint32_t ErhaiTouchHID::serviceStep() {
     if (screen.sync(this)) publishNativeProps();
     if (penRange.expire(nowMs())) releasePen();
     if (spiDma.isHalted()) {
+        reportPage.invalidate();
         if (irqPin.ok) irqPin.mask();
         releasePen();
         cancelAllTouches();
         ackPendingSleep();
         if (!publishedHalted) {
             publishedHalted = true;
-            spiDma.publishProperties(this);
+            publishSpiProps();
             IOLog("ErhaiTouch: SPI4 halted (%s); suspending touch worker\n", spiDma.errorString());
         }
         return kAsleepWaitMs;
@@ -936,6 +960,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
     struct Ops {
         ErhaiTouchHID *self;
         void onSleep() {
+            self->reportPage.invalidate();
             if (self->irqPin.ok) self->irqPin.mask();
             self->releasePen();
             self->cancelAllTouches();

@@ -125,6 +125,15 @@ static inline void nt36536_read(struct touch_spi *spi, uint32_t address, uint8_t
 #endif
 }
 
+#ifdef NT36536_CUSTOM_TRANSPORT
+/* 07a: read from the already-selected page (caller guarantees page persistence across CS release,
+ * matching nt36536_read_trim below and OnePlusOSS nvt_drivers_nt36536_noflash.c:446-475). */
+static inline void nt36536_read_cached_page(struct touch_spi *spi, uint32_t address, uint8_t *data, unsigned size)
+{
+    nt36536_bus_read_reg(spi, (uint8_t)(address & 0x7fu), data, size);
+}
+#endif
+
 /* After a reset; 0 if the chip is another one. levels collects the bus during the address byte, the idle chip select
  * included. */
 static inline int nt36536_read_trim(struct touch_spi *spi, struct nt36536_trim *trim, struct touch_spi_levels *levels)
