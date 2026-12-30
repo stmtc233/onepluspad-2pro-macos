@@ -2148,3 +2148,13 @@ listing = runpy.run_path('tools/build-support/desktop.py')['relocate'](files, ou
 assert listing.read_text() == f'Library/{bundle}\topt/erhai/{bundle}\n', listing.read_text()
 PY
 '''
+
+[[test]]
+name = "camera-denoise-digest"
+paths = ["tests/performance/camera_denoise.c", "drivers/soc/camera/ErhaiCameraIsp.h"]
+run = '''
+if [ "$(uname -s)" = Darwin ]; then
+  cc -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/camera tests/performance/camera_denoise.c -o "$OUT/denoise"
+  "$OUT/denoise" > "$OUT/denoise.csv"
+fi
+'''
