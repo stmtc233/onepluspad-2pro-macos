@@ -55,7 +55,8 @@ bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
     return thread &&
            thread->perfctl_class != PERFCONTROL_CLASS_IDLE &&
            thread->perfctl_class != PERFCONTROL_CLASS_BACKGROUND &&
-           thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
+           thread->perfctl_class != PERFCONTROL_CLASS_UTILITY &&
+           thread->perfctl_class != PERFCONTROL_CLASS_NONUI;
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
