@@ -1352,8 +1352,31 @@ void hwBusRelease(void *) { nocVote(false); }
 
 const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep, hwBusRelease};
 
+// SM8750 PCIe0 global link-down containment state (GIC SPI 140; pcie-qcom.c:469-486,2035-2045).
+volatile uint32_t gLinkDown = 0;      // per-pass latch, cleared in ladderReset()/irqOpen()
+uint32_t gLinkDownCount = 0;          // cumulative count across boot
+IOSimpleLock *gGlobalLock;
+bool gGlobalOpen;
+sm8750irq::SpiLine gGlobalLine;
+
+void linkDownClose()
+{
+  if (!gGlobalLock) return;
+  gGlobalLine.disable();
+  const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gGlobalLock);
+  gGlobalOpen = false;
+  if (gWin[kWinParf].va && pcieAccessible(gHw)) {
+    const uint32_t mask = rd32(gWin[kWinParf].va + kParfIntAllMask);
+    wr32(gWin[kWinParf].va + kParfIntAllMask, mask & ~kParfIntAllLinkDown);
+    (void)rd32(gWin[kWinParf].va + kParfIntAllMask);
+    dsb();
+  }
+  IOSimpleLockUnlockEnableInterrupt(gGlobalLock, was);
+}
+
 void chipSafeOff(PowerState &power, const Options &opt)
 {
+  linkDownClose();
   pciePmClose();
   safeOff(gHw, power, opt);
 }
@@ -1377,8 +1400,14 @@ void wcnPut() { (void)wcnPutOwners(); }
 void irqClose();
 PcieSleepState pcieDownNow()
 {
+  linkDownClose();
   pciePmClose();
   irqClose();
+  if (gWin[kWinParf].va && pcieAccessible(gHw) &&
+      (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) || (hwRead(nullptr, kWinParf, kParfLtssm) & kParfLtssmFlushMode))) {
+    if (!pcieFlushClear(gHw))
+      note("pcie0: FLUSH_MODE did not clear before power-down");
+  }
   if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) {
     nocVote(false);
     return {};
@@ -1699,6 +1728,7 @@ bool mapBar(uint64_t pa, uint32_t bytes)
 
 uint32_t barRd(void *, uint32_t off)
 {
+  if (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) return 0xffffffffu;
   if ((off & 3) || off + 4 > gBarBytes) {
     ++gBadAccess;
     return 0xffffffffu;
@@ -1707,6 +1737,7 @@ uint32_t barRd(void *, uint32_t off)
 }
 void barWr(void *, uint32_t off, uint32_t value)
 {
+  if (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) return;
   if ((off & 3) || off + 4 > gBarBytes) {
     ++gBadAccess;
     return;
@@ -1876,18 +1907,59 @@ void irqReport(const char *when)
        !gMsiPage ? "missing" : *gMsiPage == kMsiPageFill ? "untouched" : "written: the receiver let an MSI by");
 }
 
+// Primary interrupt context on the boot CPU: touches only kWinParf (never DBI/CFG/BAR0).
+void globalInterrupt(void *)
+{
+  bool linkDown = false;
+  IOSimpleLockLock(gGlobalLock);
+  if (gGlobalOpen && gWin[kWinParf].va) {
+    const uintptr_t parf = gWin[kWinParf].va;
+    const uint32_t st = rd32(parf + kParfIntAllStatus);
+    if (st & kParfIntAllLinkDown) {
+      wr32(parf + kParfIntAllClear, kParfIntAllLinkDown);
+      wr32(parf + kParfIntAllMask, rd32(parf + kParfIntAllMask) & ~kParfIntAllLinkDown);
+      (void)rd32(parf + kParfIntAllMask);
+      wr32(parf + kParfSysCtrl, rd32(parf + kParfSysCtrl) | kParfSysCtrlOutboundBlockerEn);
+      (void)rd32(parf + kParfSysCtrl);
+      dsb();
+      __atomic_store_n(&gLinkDown, 1u, __ATOMIC_RELEASE);
+      __atomic_add_fetch(&gLinkDownCount, 1u, __ATOMIC_RELAXED);
+      linkDown = true;
+    }
+  }
+  IOSimpleLockUnlock(gGlobalLock);
+  if (linkDown) gWork.kick();
+}
+
 bool irqOpen(const LinkState &link)
 {
   uint64_t bus = 0;
   uint8_t *page = arenaAlloc(gArena, 4096, &bus);
   if (!gMsiLock) gMsiLock = IOSimpleLockAlloc();
-  if (!page || !gMsiLock) return false;
+  if (!gGlobalLock) gGlobalLock = IOSimpleLockAlloc();
+  if (!page || !gMsiLock || !gGlobalLock) return false;
   gMsiPage = reinterpret_cast<volatile uint32_t *>(page);
   *gMsiPage = kMsiPageFill;
   dsb();
   gMsiAddress = bus;
-  hwWrite(nullptr, kWinParf, kParfIntAllMask, hwRead(nullptr, kWinParf, kParfIntAllMask) | kParfIntMsiLines,
-          "PARF: the MSI lines let through");
+  __atomic_store_n(&gLinkDown, 0u, __ATOMIC_RELEASE);
+  hwWrite(nullptr, kWinParf, kParfIntAllClear, kParfIntAllLinkDown, "PARF: clear stale link-down");
+  {
+    const IOInterruptState was = IOSimpleLockLockDisableInterrupt(gGlobalLock);
+    gGlobalOpen = true;
+    const uint32_t mask = rd32(gWin[kWinParf].va + kParfIntAllMask);
+    wr32(gWin[kWinParf].va + kParfIntAllMask, mask | kParfIntMsiLines | kParfIntAllLinkDown);
+    (void)rd32(gWin[kWinParf].va + kParfIntAllMask);
+    dsb();
+    IOSimpleLockUnlockEnableInterrupt(gGlobalLock, was);
+  }
+  if (gGlobalLine.up) {
+    gGlobalLine.enable();
+  } else {
+    const IOReturn grc = gGlobalLine.attach(sm8750irq::intid(kGlobalSpi), false, globalInterrupt, nullptr);
+    note("level 4: interrupts: global link-down SPI %u attached: %#x, readback %#x, router %#llx",
+         kGlobalSpi, grc, gGlobalLine.readback, (unsigned long long)gGlobalLine.router);
+  }
   withMsiReceiver([](MsiReceiver &r) { r.start(DbiIo(), gMsiAddress); });
   if (gMsiLine.up) {
     gMsiLine.enable();
@@ -1910,6 +1982,7 @@ bool irqOpen(const LinkState &link)
 // says nothing.
 void irqClose()
 {
+  linkDownClose();
   if (!gMsiLock) return;
   gMsiLine.disable();
   withMsiReceiver([](MsiReceiver &r) { r.stop(DbiIo()); });
@@ -2081,6 +2154,7 @@ ChipQuiesce gQuiesce;
 void chipQuiesce()
 {
   renew(gQuiesce);
+  if (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) return;
   if (!gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !pcieAccessible(gHw) ||
       !(hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp))
     return;
@@ -2097,11 +2171,13 @@ void chipQuiesce()
 template <class EndpointOff>
 PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
 {
+  linkDownClose();
   pciePmClose();
   irqClose();
-  chipQuiesce();
+  const bool linkDown = __atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) != 0;
+  if (!linkDown) chipQuiesce();
   PcieSuspend s;
-  if (gWin[kWinGcc].va && gWin[kWinTcsr].va && gWin[kWinParf].va && gWin[kWinDbi].va) {
+  if (!linkDown && gWin[kWinGcc].va && gWin[kWinTcsr].va && gWin[kWinParf].va && gWin[kWinDbi].va) {
     s = pcieSuspend(gHw, power, opt, endpointOff);
   } else {
     safeOff(gHw, power, opt);
@@ -2638,6 +2714,12 @@ bool gChipDead;
 unsigned gM0Events, gM1Answers;
 unsigned pump(bool &stop)
 {
+  if (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) {
+    if (!gChipDead) note("pcie0: surprise link-down detected; halting BAR0 access");
+    gChipDead = true;
+    stop = true;
+    return 0;
+  }
   bool fatal = false;
   const unsigned seen = ipcrPoll(gIpcr, gContexts, gMhiIo, [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length,
                                                                uint8_t *va) {
@@ -2676,8 +2758,13 @@ unsigned pump(bool &stop)
   if (seen) ipcrPostRx(gIpcr, gMhiIo);
   // A flow-control answer the link refused when it was due goes out now (the firmware sends nothing more to our port without it).
   qcom_qrtr_poll(&gRouter);
-  const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
-  if (h.dead()) fatal = true;
+  if (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) {
+    if (!gChipDead) note("pcie0: surprise link-down detected; halting BAR0 access");
+    fatal = true;
+  } else {
+    const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
+    if (h.dead()) fatal = true;
+  }
   if (fatal) gChipDead = true;
   stop = fatal;
   return seen;
@@ -4826,8 +4913,8 @@ struct PsState {
 };
 PsState gPs;
 
-// Max formatted length is ~520 B (cached Level 3 caps, UINT32_MAX counters, shadow, msi, post-reset link) + NUL.
-constexpr size_t kPciePmBufBytes = 576;
+// Max formatted length is ~545 B (cached Level 3 caps, UINT32_MAX counters, shadow, msi, post-reset link, link_down) + NUL.
+constexpr size_t kPciePmBufBytes = 608;
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
 {
@@ -4854,7 +4941,7 @@ int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e
 }
 
 int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCounters &cnt,
-                 const PciePmShadow &shadow = {}, const PciePmDiag &diag = {})
+                 const PciePmShadow &shadow = {}, const PciePmDiag &diag = {}, uint32_t linkDowns = 0)
 {
   if (!c.valid) return snprintf(line, cap, "valid=0");
   int n = snprintf(line, cap, "valid=1 cached=1 cnt_live=%u pm_ctrl=%08x pm_stts=%08x ",
@@ -4884,7 +4971,8 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCount
     if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
     n += m;
   }
-  return n;
+  m = snprintf(line + n, cap - size_t(n), " link_down=%u", linkDowns);
+  return m < 0 ? m : n + m;
 }
 
 int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -4893,6 +4981,7 @@ int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   PciePmCounters cnt;
   PciePmShadow shadow;
   PciePmDiag diag;
+  const uint32_t linkDowns = __atomic_load_n(&gLinkDownCount, __ATOMIC_RELAXED);
   IOLockLock(gPciePmLock);
   caps = gPciePm;
   shadow = gPciePmShadow;
@@ -4903,7 +4992,7 @@ int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     pciePmSampleCounters(gHw, cnt, true);
   IOLockUnlock(gPciePmLock);
   char line[kPciePmBufBytes];
-  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow, diag);
+  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow, diag, linkDowns);
   if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
   return SYSCTL_OUT(req, line, size_t(n) + 1);
 }
@@ -7462,6 +7551,7 @@ __attribute__((noinline)) void ladderReset()
   gDpPlanned = false;
   linkReset(gLink);
   gLinkRunning = false;
+  __atomic_store_n(&gLinkDown, 0u, __ATOMIC_RELEASE);
   staPmfReset(gSta);
   saeRelayReset(gSta.sae);
   renew(gSta);

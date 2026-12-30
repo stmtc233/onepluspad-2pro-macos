@@ -130,9 +130,13 @@ constexpr uint16_t kStreamRoot = 0x1400, kStreamEndpoint = 0x1401;
 // clear) and holds the line up while it is enabled and not masked. Vectors 0-31 are the DT's "msi0" line, GIC SPI 141.
 constexpr uint32_t kDbiMsiAddrLo = 0x820, kDbiMsiAddrHi = 0x824, kDbiMsiEnable = 0x828, kDbiMsiMask = 0x82c, kDbiMsiStatus = 0x830;
 constexpr uint32_t kMsiSpi = 141;
+// Global controller interrupt (linux-sm8750@e87020348141 arch/arm64/boot/dts/qcom/sm8750.dtsi:6691,6700).
+constexpr uint32_t kGlobalSpi = 140;
 // The wrapper's gate in front of the eight lines: these bits of PARF_INT_ALL_MASK let them through (pcie-qcom.c
 // PARF_INT_MSI_DEV_0_7; the register is non-sticky, so it is written after each reset of the controller).
 constexpr uint32_t kParfIntMsiLines = 0xffu << 23;
+// Link-down global interrupt bit (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:163-164).
+constexpr uint32_t kParfIntAllLinkDown = 1u << 1;
 // The vectors, at ath12k's bases (linux-sm8750@e87020348141 ath12k/wifi7/pci.c:48-54):
 // 0..2 MHI (BHI, ER0, ER1), 3..7 CE, 8..15 DP.
 constexpr uint32_t kMsiVectorMhi = 0, kMsiVectorCe = 3, kMsiVectorDp = 8;
@@ -191,8 +195,19 @@ constexpr uint32_t kParfMhiClockResetCtrl = 0x174, kParfAxiMstrWrAddrHalt = 0x1a
                    kParfIntAllMask = 0x22c, kParfDbiBaseHi = 0x354, kParfSlvSpaceHi = 0x35c, kParfAtuBaseHi = 0x638,
                    kParfBdfToSidTable = 0x2000;
 constexpr uint32_t kParfDeviceTypeRc = 4, kParfPhyTestPwrDown = 1u << 0, kParfBdfToSidBypass = 1u << 0,
-                   kParfSysCtrlMstrAxiClkEnable = 1u << 29, kParfMhiClockResetCtrlBypass = 1u << 4, kParfPmCtrlReqNotEntr = 1u << 5,
+                   kParfSysCtrlOutboundBlockerEn = 1u << 26, kParfSysCtrlMstrAxiClkEnable = 1u << 29,
+                   kParfMhiClockResetCtrlBypass = 1u << 4, kParfPmCtrlReqNotEntr = 1u << 5,
                    kParfAxiMstrWrHaltEnable = 1u << 31;
+// Outbound blocker ranges and ECAM base (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:83-94).
+constexpr uint32_t kParfBlockSlvAxiWrBase = 0x360, kParfBlockSlvAxiWrBaseHi = 0x364,
+                   kParfBlockSlvAxiWrLimit = 0x368, kParfBlockSlvAxiWrLimitHi = 0x36c,
+                   kParfBlockSlvAxiRdBase = 0x370, kParfBlockSlvAxiRdBaseHi = 0x374,
+                   kParfBlockSlvAxiRdLimit = 0x378, kParfBlockSlvAxiRdLimitHi = 0x37c,
+                   kParfEcamBase = 0x380, kParfEcamBaseHi = 0x384;
+// Flush-mode handshake (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:159-160,178,208).
+constexpr uint32_t kParfLtssmSwClearFlush = 1u << 10, kParfLtssmFlushMode = 1u << 11;
+constexpr uint32_t kParfStatusFlushCompleted = 1u << 8;
+constexpr uint32_t kParfFlushPollUs = 10, kParfFlushPolls = 10;   // FLUSH_TIMEOUT_US = 100 us
 // The BDF-to-SID hash table: 256 words of (BDF << 16 | SID offset << 8 | next), indexed by a CRC-8 (polynomial 0x07, MSB first,
 // the requester ID's high byte then its low byte) of the requester ID; used once the bypass bit is clear.
 constexpr uint8_t kBdfHashPoly = 0x07;

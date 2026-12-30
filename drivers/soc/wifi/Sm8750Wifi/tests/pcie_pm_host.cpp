@@ -329,6 +329,81 @@ static void testMissingCapabilitiesClearReusedState()
   CHECK(!m.readOffset(kWinCfg, 0x04) && !m.readOffset(kWinCfg, 0x08) && !m.readOffset(kWinCfg, 0x0c));
 }
 
+static void testOutboundBlockerInit()
+{
+  RegModel m;
+  m.set(kWinParf, kParfSysCtrl, 0x00000000u);
+  pcieInitOutboundBlocker(m.hw());
+  CHECK(m.regs[RegModel::key(kWinParf, kParfEcamBase)] == uint32_t(kDbi));
+  CHECK(m.regs[RegModel::key(kWinParf, kParfEcamBaseHi)] == uint32_t(kDbi >> 32));
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiWrBase)] == 0u);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiWrBaseHi)] == 0u);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiWrLimit)] == 0xffffffffu);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiWrLimitHi)] == 0xffffffffu);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiRdBase)] == 0u);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiRdBaseHi)] == 0u);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiRdLimit)] == 0xffffffffu);
+  CHECK(m.regs[RegModel::key(kWinParf, kParfBlockSlvAxiRdLimitHi)] == 0xffffffffu);
+  // Must leave OUTBOUND_BLOCKER_EN clear during normal operation.
+  CHECK((m.regs[RegModel::key(kWinParf, kParfSysCtrl)] & kParfSysCtrlOutboundBlockerEn) == 0u);
+}
+
+static void testOutboundBlockerEnable()
+{
+  RegModel m;
+  m.set(kWinParf, kParfSysCtrl, 0x00003000u);
+  pcieEnableOutboundBlocker(m.hw());
+  CHECK(m.regs[RegModel::key(kWinParf, kParfSysCtrl)] == (0x00003000u | kParfSysCtrlOutboundBlockerEn));
+  CHECK(!m.writes.empty() && m.writes.back().win == kWinParf && m.writes.back().off == kParfSysCtrl);
+  // Trailing readback flush on kParfSysCtrl after the write.
+  CHECK(!m.reads.empty() && m.reads.back().win == kWinParf && m.reads.back().off == kParfSysCtrl);
+}
+
+static void testFlushClear()
+{
+  // (a) Not in FLUSH_MODE: returns true immediately with zero writes.
+  {
+    RegModel m;
+    m.set(kWinParf, kParfLtssm, kParfLtssmEnable | kLtssmL0);
+    CHECK(pcieFlushClear(m.hw()));
+    CHECK(m.writes.empty());
+  }
+  // (b) In FLUSH_MODE with FLUSH_COMPLETED set: clears flush mode and waits for bit to drop.
+  {
+    struct FlushModel : RegModel {
+      unsigned ltssmReads = 0;
+      uint32_t readHook(unsigned win, uint32_t off)
+      {
+        reads.push_back({win, off});
+        if (win == kWinParf && off == kParfLtssm) {
+          ++ltssmReads;
+          return ltssmReads <= 2 ? (kParfLtssmFlushMode | kLtssmL0) : kLtssmL0;
+        }
+        auto it = regs.find(key(win, off));
+        return it == regs.end() ? 0u : it->second;
+      }
+    } fm;
+    fm.set(kWinParf, kParfStatus, kParfStatusFlushCompleted);
+    Hw hw = fm.hw();
+    hw.ctx = &fm;
+    hw.read = [](void *p, unsigned w, uint32_t o) { return static_cast<FlushModel *>(p)->readHook(w, o); };
+    hw.udelay = [](void *, unsigned) {};
+    CHECK(pcieFlushClear(hw));
+    CHECK(fm.writes.size() == 1 && fm.writes[0].win == kWinParf && fm.writes[0].off == kParfLtssm);
+    CHECK((fm.regs[RegModel::key(kWinParf, kParfLtssm)] & kParfLtssmSwClearFlush) != 0);
+  }
+  // (c) Stuck FLUSH_COMPLETED == 0: bounded timeout returns false without writing SW_CLEAR_FLUSH_MODE.
+  {
+    RegModel m;
+    m.set(kWinParf, kParfLtssm, kParfLtssmFlushMode);
+    m.set(kWinParf, kParfStatus, 0);
+    Hw hw = m.hw();
+    hw.udelay = [](void *, unsigned) {};
+    CHECK(!pcieFlushClear(hw));
+    CHECK(m.writes.empty());
+  }
+}
+
 }  // namespace
 
 int main()
@@ -339,6 +414,9 @@ int main()
   testRootPortDbiBoundary();
   testMalformedExtCapLists();
   testMissingCapabilitiesClearReusedState();
+  testOutboundBlockerInit();
+  testOutboundBlockerEnable();
+  testFlushClear();
   if (failures) {
     std::printf("pcie_pm_host: %d failures\n", failures);
     return 1;

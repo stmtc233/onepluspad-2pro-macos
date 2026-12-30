@@ -372,6 +372,46 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   return s;
 }
 
+// Program SM8750 outbound blocker address ranges without enabling OUTBOUND_BLOCKER_EN
+// (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:469-486).
+inline void pcieInitOutboundBlocker(const Hw &hw)
+{
+  using namespace detail;
+  if (!hw.write) return;
+  wr(hw, kWinParf, kParfEcamBase, uint32_t(kDbi), "PARF ECAM base");
+  wr(hw, kWinParf, kParfEcamBaseHi, uint32_t(kDbi >> 32), "PARF ECAM base high");
+  wr(hw, kWinParf, kParfBlockSlvAxiWrBase, 0, "PARF blocker WR base");
+  wr(hw, kWinParf, kParfBlockSlvAxiWrBaseHi, 0, "PARF blocker WR base high");
+  wr(hw, kWinParf, kParfBlockSlvAxiWrLimit, 0xffffffffu, "PARF blocker WR limit");
+  wr(hw, kWinParf, kParfBlockSlvAxiWrLimitHi, 0xffffffffu, "PARF blocker WR limit high");
+  wr(hw, kWinParf, kParfBlockSlvAxiRdBase, 0, "PARF blocker RD base");
+  wr(hw, kWinParf, kParfBlockSlvAxiRdBaseHi, 0, "PARF blocker RD base high");
+  wr(hw, kWinParf, kParfBlockSlvAxiRdLimit, 0xffffffffu, "PARF blocker RD limit");
+  wr(hw, kWinParf, kParfBlockSlvAxiRdLimitHi, 0xffffffffu, "PARF blocker RD limit high");
+}
+
+// Enable outbound blocker on surprise link-down and flush with a readback (pcie-qcom.c:1469-1478).
+inline void pcieEnableOutboundBlocker(const Hw &hw)
+{
+  using namespace detail;
+  if (!hw.read || !hw.write) return;
+  setBits(hw, kWinParf, kParfSysCtrl, kParfSysCtrlOutboundBlockerEn, "PARF: outbound blocker on");
+  (void)rd(hw, kWinParf, kParfSysCtrl);
+}
+
+// Wait for pending transactions and clear FLUSH_MODE before resetting/collapsing the controller
+// (linux-sm8750@e87020348141 drivers/pci/controller/dwc/pcie-qcom.c:1917-1938).
+inline bool pcieFlushClear(const Hw &hw)
+{
+  using namespace detail;
+  if (!hw.read || !hw.write) return false;
+  if (!(rd(hw, kWinParf, kParfLtssm) & kParfLtssmFlushMode)) return true;
+  if (!waitSet(hw, kWinParf, kParfStatus, kParfStatusFlushCompleted, kParfFlushPolls, kParfFlushPollUs, nullptr))
+    return false;
+  setBits(hw, kWinParf, kParfLtssm, kParfLtssmSwClearFlush, "PARF LTSSM: clear flush mode");
+  return waitClear(hw, kWinParf, kParfLtssm, kParfLtssmFlushMode, kParfFlushPolls, kParfFlushPollUs, nullptr);
+}
+
 // The controller's registers answer only while its power domain is up and its configuration clock is voted.
 inline bool pcieAccessible(const Hw &hw)
 {
@@ -659,6 +699,7 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
   setBits(hw, kWinParf, kParfMhiClockResetCtrl, kParfMhiClockResetCtrlBypass, "PARF MHI clock reset control");
   clearBits(hw, kWinParf, kParfPmCtrl, kParfPmCtrlReqNotEntr, "PARF PM control");
   setBits(hw, kWinParf, kParfAxiMstrWrAddrHalt, kParfAxiMstrWrHaltEnable, "PARF AXI master write halt");
+  pcieInitOutboundBlocker(hw);
   l.parfDeviceType = rd(hw, kWinParf, kParfDeviceType);
   l.parfPhyCtrl = rd(hw, kWinParf, kParfPhyCtrl);
   l.parfDbiBase = rd(hw, kWinParf, kParfDbiBase);
