@@ -47,6 +47,7 @@
 // which is level 6's doorway), sm8750-wifi-shadow=0 (disable the shadow register list and BAR0 shadow doorbells),
 // sm8750-wifi-aspm=0 (disable PCIe Common Clock, LTR, and ASPM L1; default 1 when multi-MSI is active),
 // sm8750-wifi-mhipm=0 (disable MHI M2 runtime PM and hold MHI_DEV_WAKE=1; default 1 over pure ASPM L1),
+// sm8750-wifi-imps=0 (disable WMI_PDEV_PARAM_IDLE_PS_CONFIG=1 IMPS; default 1),
 // sm8750-wifi-wmitimeout=MS (the deadline of each level 6 step, default 10000), sm8750-wifi-scanwait=MS (how long the scan itself
 // may take, default 12000), sm8750-wifi-l6pre=N (the radio's set-up between the firmware's ready event and level 6's virtual
 // device, default 0x3f = 63: bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list of its regulatory event,
@@ -144,7 +145,7 @@ namespace {
 struct Args {
   uint32_t level, spmi, smmu, cmddb, hwcg, delay, repeat, samples;
   uint32_t gen, physeq, rcg, blind, release, stop, dmaMib, fwTimeoutMs;
-  uint32_t iova, mode, shadow, aspm, mhiPm, qmiTimeoutMs;
+  uint32_t iova, mode, shadow, aspm, mhiPm, imps, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, ctxearly, ras;
@@ -203,6 +204,7 @@ void readArgs()
   gArgs.shadow = bootArg("sm8750-wifi-shadow", 1);
   gArgs.aspm = bootArg("sm8750-wifi-aspm", 1);
   gArgs.mhiPm = bootArg("sm8750-wifi-mhipm", 1);
+  gArgs.imps = bootArg("sm8750-wifi-imps", 1) ? 1u : 0u;
   gArgs.qmiTimeoutMs = bootArg("sm8750-wifi-qmitimeout", kWlfwTimeoutMs);
   if (gArgs.qmiTimeoutMs < 1000 || gArgs.qmiTimeoutMs > 60000) gArgs.qmiTimeoutMs = kWlfwTimeoutMs;
   gArgs.wmiTimeoutMs = bootArg("sm8750-wifi-wmitimeout", kWmiTimeoutMs);
@@ -2684,6 +2686,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     initialWakeOk = mhiDevWake(gMhiIo, boot.reglen, true);
     note("level 4: device wake %s", initialWakeOk ? "asserted (channel 127's doorbell = 1)" : "NOT asserted: the doorbell array is outside BAR0");
   }
+  gLastMhiHealthMs = 0;
   const bool pmInit = mhiPmInit(gMhiPm, gMhiIo, boot.reglen, initialWakeOk);
   mhiPmPublish();
   if (!pmInit) note("level 4: MHI PM wake doorbell unusable (chdb outside < %#x)", kAccessAlwaysOff);
@@ -2847,6 +2850,7 @@ void wlfwEventNote(void *, const WlfwEvent &e)
 // gChipDead says that it died rather than refused.
 bool gChipDead;
 unsigned gM0Events, gM1Answers;
+uint64_t gLastMhiHealthMs = 0;
 
 void handleMhiCtrlEvent(uint32_t kind, uint32_t code, bool &fatal)
 {
@@ -2961,11 +2965,16 @@ unsigned pump(bool &stop)
     mhiPmPublish();
     fatal = true;
   } else {
-    const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
-    if (h.dead()) {
-      mhiPmOnError(gMhiPm);
-      mhiPmPublish();
-      fatal = true;
+    const bool irqHealthy = gMsi.enabled && gMsi.multiVector && gMsiLine.live();
+    const uint64_t now = nowMs();
+    if (mhiPmShouldPollHealth(gMhiPm, irqHealthy, seen != 0, now, gLastMhiHealthMs)) {
+      gLastMhiHealthMs = now;
+      const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
+      if (h.dead()) {
+        mhiPmOnError(gMhiPm);
+        mhiPmPublish();
+        fatal = true;
+      }
     }
   }
   if (fatal) gChipDead = true;
@@ -3619,6 +3628,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
         shadowOk && apOk && !gChipDead && !__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) {
       __atomic_store_n(&gLinkRunning, true, __ATOMIC_RELEASE);   // hold exclusive ownership before enabling M2
       const bool on = mhiPmEnable(gMhiPm, gMhiIo);
+      if (on) gLastMhiHealthMs = nowMs();
       mhiPmPublish();
       note("level 6: MHI runtime PM (M2) %s (chdb=%#x erdb=%#x bhi=%#x shadow ce=%u/%u dp=%u/%u)",
            on ? "enabled" : "not enabled", gMhiPm.chdbOff, gIpcr.erdb, gBoot.bhi,
@@ -3644,6 +3654,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   // join profile already set that names the station's address gives the device that address (en1 takes the same).
   options.handOff = gArgs.level >= 7 && !(gArgs.l6pre & kPreNoScan);
   options.noScan = gPass.fast && options.handOff;
+  options.idlePs = gArgs.imps != 0;
   if (options.noScan)
     note("level 6: a fast restart: no scan (the last network is joined directly; sm8750-wifi-fastrestart=0 scans as the boot)");
   if (gArgs.level >= 7) options.ownMacSet = profileOwnMac(options.ownMac);
@@ -3660,9 +3671,9 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   for (unsigned i = 0; i < 3; ++i) options.country[i] = gCountryWanted[i];
   if (!countryValid(options.country))
     note("level 6: the country: no sm8750-wifi-country: the firmware's own regulatory domain stays");
-  note("level 6: before the virtual device (sm8750-wifi-l6pre=%#x): hardware mode %u, the radio's parameters %u, the channel "
+  note("level 6: before the virtual device (sm8750-wifi-l6pre=%#x): hardware mode %u, the radio's parameters %u (idle_ps=%u), the channel "
        "list %u (the regulatory event waited for %u, up to %u ms), a usable device address %u, paced %u ms, no scan %u",
-       gArgs.l6pre, (gArgs.l6pre & kPreHwMode) ? 1u : 0u, (gArgs.l6pre & kPrePdevParams) ? 1u : 0u,
+       gArgs.l6pre, (gArgs.l6pre & kPreHwMode) ? 1u : 0u, (gArgs.l6pre & kPrePdevParams) ? 1u : 0u, options.idlePs ? 1u : 0u,
        (gArgs.l6pre & kPreChanList) ? 1u : 0u, (gArgs.l6pre & kPreRegWait) ? 1u : 0u, gArgs.l6regwait,
        (gArgs.l6pre & kPreVdevMac) ? 1u : 0u, (gArgs.l6pre & kPrePace) ? gArgs.l6pace : 0u,
        (gArgs.l6pre & kPreNoScan) ? 1u : 0u);
@@ -3752,7 +3763,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
        "address comes from %s; the last command went out at step %d",
        gLink.hwModeSent ? "sent" : "not sent",
        gLink.hwModeSent ? (gLink.hwModeAnswered ? gLink.hwModeStatus ? " (refused)" : " (accepted)" : " (not answered)") : "",
-       gLink.paramsSent, kPdevParamCount,
+       gLink.paramsSent, gLink.options.idlePs ? kPdevParamCount : (kPdevParamCount - 1u),
        gLink.chanListSent ? (gLink.chanListFromEvent ? "sent from the firmware's regulatory event" : "sent from this driver's "
                                                                                                      "own list")
                           : "not sent",
@@ -7845,6 +7856,7 @@ __attribute__((noinline)) void ladderReset()
   gMsiPage = nullptr;
   gChipDead = false;
   gM0Events = gM1Answers = 0;
+  gLastMhiHealthMs = 0;
   renew(gRouter);
   renew(gClient);
   gQrtrUnrouted = 0;

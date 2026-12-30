@@ -160,6 +160,8 @@ struct LinkOptions {
   // and how long the firmware's answer is waited for (here and for level 7's changes).
   char country[3] = {};
   uint32_t countryWaitMs = kCountryWaitMsDefault;
+  // WMI_PDEV_PARAM_IDLE_PS_CONFIG=1 (IMPS), matching ath12k for WCN7860.
+  bool idlePs = true;
 };
 
 // One channel visit as the firmware's channel-information event ends it.
@@ -546,7 +548,7 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     break;
   case kLinkSendPdevParam: {
     PdevParam plan[kPdevParamCount];
-    const uint32_t count = pdevParamPlan(plan, kPdevParamCount, chainMaskOf(link.caps.rfChains));
+    const uint32_t count = pdevParamPlan(plan, kPdevParamCount, chainMaskOf(link.caps.rfChains), link.options.idlePs);
     if (link.paramsSent >= count) {
       link.pending = kLinkSendNothing;
       return false;

@@ -370,7 +370,7 @@ struct PdevParam {
   uint32_t param, value;
 };
 
-inline uint32_t pdevParamPlan(PdevParam *out, uint32_t capacity, uint32_t chainMask)
+inline uint32_t pdevParamPlan(PdevParam *out, uint32_t capacity, uint32_t chainMask, bool idlePs = true)
 {
   const PdevParam list[] = {
       {kWmiPdevParamPmfQos, 1},
@@ -379,14 +379,15 @@ inline uint32_t pdevParamPlan(PdevParam *out, uint32_t capacity, uint32_t chainM
       {kWmiPdevParamMeshMcastEnable, 1},
       {kWmiPdevParamTxChainMask, chainMask},
       {kWmiPdevParamRxChainMask, chainMask},
+      {kWmiPdevParamIdlePsConfig, 1},
   };
-  const uint32_t count = sizeof list / sizeof list[0];
+  const uint32_t count = idlePs ? 7u : 6u;
   if (!out || capacity < count) return 0;
   for (uint32_t i = 0; i < count; ++i) out[i] = list[i];
   return count;
 }
 
-constexpr uint32_t kPdevParamCount = 6;
+constexpr uint32_t kPdevParamCount = 7;
 
 // The channel list a chip with no usable regulatory event still takes: every channel of WifiHw.h, the 5 GHz band's radar
 // channels marked passive, which is what a host's own regulatory database would have said about them. Used only when the

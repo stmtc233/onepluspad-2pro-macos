@@ -1093,6 +1093,7 @@ static void testRadioSetup()
     CHECK(h.firmware.params[3].first == kWmiPdevParamMeshMcastEnable && h.firmware.params[3].second == 1);
     CHECK(h.firmware.params[4].first == kWmiPdevParamTxChainMask && h.firmware.params[4].second == 0x3);
     CHECK(h.firmware.params[5].first == kWmiPdevParamRxChainMask && h.firmware.params[5].second == 0x3);
+    CHECK(h.firmware.params[6].first == kWmiPdevParamIdlePsConfig && h.firmware.params[6].second == 1);
     // The regulatory event the firmware sent, as the driver read it.
     CHECK(h.link.reg.seen && !h.link.reg.extended && std::string(h.link.reg.alpha2) == "CN");
     CHECK(h.link.reg.rules24 == 1 && h.link.reg.rules5 == 2 && h.link.reg.ruleCount == 3 && h.link.reg.rulesDropped == 0);
@@ -1114,7 +1115,7 @@ static void testRadioSetup()
     // The order the commands went out in: the mode, the parameters, the list, the device, the scan.
     const std::vector<uint32_t> &order = h.firmware.commandOrder;
     // (the MAC configuration follows the mode, the firmware's extended capability having announced one)
-    CHECK(order.size() >= 11);
+    CHECK(order.size() >= 12);
     CHECK(order[0] == uint32_t(kWmiCmdInit));
     CHECK(order[1] == uint32_t(kWmiCmdPdevSetHwMode));
     CHECK(order[2] == uint32_t(kWmiCmdPdevSetHwMode) + 1);
@@ -1123,6 +1124,20 @@ static void testRadioSetup()
     CHECK(order[4 + kPdevParamCount] == uint32_t(kWmiCmdVdevCreate));
     CHECK(order[5 + kPdevParamCount] == uint32_t(kWmiCmdStartScan));
     CHECK(h.link.scan.count == 3 && h.link.unexpected == 0 && h.link.unknownEvents == 0);
+  }
+  {   // idlePs disabled sends only the 6 base parameters and omits WMI_PDEV_PARAM_IDLE_PS_CONFIG
+    Host h;
+    CHECK(h.start());
+    LinkOptions opt;
+    opt.idlePs = false;
+    h.begin(opt);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.firmware.paramsSeen == 6 && h.firmware.params.size() == 6);
+    bool sawIdlePs = false;
+    for (const auto &p : h.firmware.params)
+      if (p.first == kWmiPdevParamIdlePsConfig) sawIdlePs = true;
+    CHECK(!sawIdlePs);
   }
   {   // the extended regulatory event: the same rules, read through the longer header and the wider rule
     Host h;

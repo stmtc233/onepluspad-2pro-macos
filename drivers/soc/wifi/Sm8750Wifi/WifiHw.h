@@ -306,6 +306,8 @@ constexpr uint32_t kMhiDevWakeChannel = 127;
 // (linux-sm8750@e87020348141 drivers/net/wireless/ath/ath12k/pci.c:37,1182-1255).
 constexpr uint32_t kAccessAlwaysOff = 0xfe0u;
 constexpr uint32_t kMhiWakeSyncTimeoutMs = 200u;
+// Fallback MHISTATUS/BHI_EXECENV poll interval while MHI PM and multi-MSI ER0 IRQs are active.
+constexpr uint64_t kMhiHealthWatchdogMs = 10000u;
 constexpr uint32_t kDpShadowRings = 7u;
 
 // ---- the PCIe NoC's bus clock manager (level 3, before the clocks) ----
@@ -776,8 +778,10 @@ constexpr uint32_t kScanWaitMsDefault = 12000;    // how long the scan itself ma
 // regulatory event allows (WMI_SCAN_CHAN_LIST). Its virtual device is never created with an all-zero address either: a host
 // that has none of its own makes a locally administered one. Facts of the same Ubuntu tree (§3), behaviour only.
 constexpr uint32_t kWmiHwModeDbs = 1;             // the mode a single-radio chip of this family is put in
+// linux-sm8750@e87020348141 drivers/net/wireless/ath/ath12k/wmi.h:986, mac.c:9872-9879, wifi7/hw.c:769 (WCN7860 idle_ps=true).
 constexpr uint32_t kWmiPdevParamTxChainMask = 0x01, kWmiPdevParamRxChainMask = 0x02, kWmiPdevParamDynamicBw = 0x0a,
-                   kWmiPdevParamPmfQos = 0x22, kWmiPdevParamArpAcOverride = 0x23, kWmiPdevParamMeshMcastEnable = 0x8f;
+                   kWmiPdevParamPmfQos = 0x22, kWmiPdevParamArpAcOverride = 0x23, kWmiPdevParamIdlePsConfig = 0x2c,
+                   kWmiPdevParamMeshMcastEnable = 0x8f;
 // The address a virtual device takes when the firmware reports none: locally administered (bit 1 of the first byte), not a
 // group address, and piano's own three middle bytes so that two tablets on one network cannot collide by construction. The
 // unit's own address is in the persist partition and is never built into an image (docs §13.1). The last byte is 0x04:

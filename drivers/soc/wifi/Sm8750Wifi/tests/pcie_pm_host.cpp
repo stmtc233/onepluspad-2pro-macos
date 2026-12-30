@@ -1025,6 +1025,29 @@ static void testMhiPmDisable()
   }
 }
 
+static void testMhiPmShouldPollHealth()
+{
+  MhiPm pm;
+  pm.enabled = false;
+  pm.state = kMhiPmM2;
+  // Disabled PM always polls.
+  CHECK(mhiPmShouldPollHealth(pm, true, false, 1000, 999));
+  // Unhealthy IRQ always polls.
+  pm.enabled = true;
+  CHECK(mhiPmShouldPollHealth(pm, false, false, 1000, 999));
+  // Seeing MHI/ER0 events always polls even in M2 or within the watchdog interval.
+  CHECK(mhiPmShouldPollHealth(pm, true, true, 1000, 999));
+  // Idle in M2 with healthy IRQs skips polling even after the interval expires.
+  CHECK(!mhiPmShouldPollHealth(pm, true, false, 20000, 1000));
+  // In M0, skip polling before the interval expires or if the clock moves backwards.
+  pm.state = kMhiPmM0;
+  CHECK(!mhiPmShouldPollHealth(pm, true, false, 10999, 1000));
+  CHECK(!mhiPmShouldPollHealth(pm, true, false, 500, 1000));
+  // In M0, poll when never sampled or once the watchdog interval has elapsed.
+  CHECK(mhiPmShouldPollHealth(pm, true, false, 1000, 0));
+  CHECK(mhiPmShouldPollHealth(pm, true, false, 11000, 1000));
+}
+
 }  // namespace
 
 int main()
@@ -1049,6 +1072,7 @@ int main()
   testMhiPmWakeSyncPendingM1Race();
   testMhiPmWakeSyncAbortPaths();
   testMhiPmDisable();
+  testMhiPmShouldPollHealth();
   if (failures) {
     std::printf("pcie_pm_host: %d failures\n", failures);
     return 1;

@@ -834,4 +834,15 @@ inline bool mhiPmDisable(MhiPm &pm, const MhiIo &io, DrainEr0 drainEr0, Udelay u
   return mhiPmEnsureAwake(pm, io, drainEr0, udelay, msleep, nowMs, linkDown, timeoutMs);
 }
 
+// When MHI runtime PM and multi-MSI ER0 interrupts are healthy, avoid unconditional per-turn BAR0 MMIO reads
+// (MHISTATUS + BHI_EXECENV) that exit PCIe ASPM L1 and reset the WCN7860 M1 inactivity timer.
+inline bool mhiPmShouldPollHealth(const MhiPm &pm, bool irqHealthy, bool mhiEventsSeen, uint64_t nowMs,
+                                  uint64_t lastHealthMs, uint64_t intervalMs = kMhiHealthWatchdogMs)
+{
+  if (!pm.enabled || !irqHealthy) return true;
+  if (mhiEventsSeen) return true;
+  if (pm.state == kMhiPmM2) return false;
+  return !lastHealthMs || (nowMs >= lastHealthMs && nowMs - lastHealthMs >= intervalMs);
+}
+
 }  // namespace sm8750wifi

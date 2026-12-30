@@ -345,9 +345,13 @@ static void testVdev()
   CHECK(modeCmd && size == 3 * 4);
   CHECK(modeCmd && wmiGet(modeCmd, 0) == kWmiPdevIdSoc && wmiGet(modeCmd, 1) == kWmiHwModeDbs && wmiGet(modeCmd, 2) == 0);
   PdevParam plan[kPdevParamCount];
+  CHECK(kPdevParamCount == 7);
   CHECK(pdevParamPlan(plan, kPdevParamCount, 0x3) == kPdevParamCount);
   CHECK(plan[0].param == kWmiPdevParamPmfQos && plan[5].param == kWmiPdevParamRxChainMask && plan[5].value == 0x3);
-  CHECK(pdevParamPlan(plan, 2, 0x3) == 0);   // a plan that does not fit is not written at all
+  CHECK(plan[6].param == kWmiPdevParamIdlePsConfig && plan[6].value == 1);
+  CHECK(pdevParamPlan(plan, kPdevParamCount, 0x3, false) == 6);
+  CHECK(pdevParamPlan(plan, 6, 0x3, true) == 0);   // a plan that does not fit is not written at all
+  CHECK(pdevParamPlan(plan, 5, 0x3, false) == 0);
 }
 
 static void testPeer()
