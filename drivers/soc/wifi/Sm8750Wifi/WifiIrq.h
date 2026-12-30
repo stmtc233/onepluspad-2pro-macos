@@ -38,19 +38,23 @@ struct MsiReceiver {
     io.write(kDbiMsiStatus, ~0u);
     (void)io.read(kDbiMsiMask);   // the line is down before the owner goes on to the power
   }
-  // From the handler: the vectors that had latched, 0 when the line was not the receiver's.
+  // From the handler: the active (unmasked) vectors that had latched, 0 when none of our enabled/unmasked bits fired.
+  // CE/DP vectors are masked until arm(); MHI control vectors (0..2) stay unmasked so state/EE events are not held back.
   template <class Io>
   uint32_t take(const Io &io)
   {
     if (!open) return 0;
-    const uint32_t vectors = io.read(kDbiMsiStatus);
+    const uint32_t vectors = io.read(kDbiMsiStatus) & (masked ? kMsiVectorMaskMhi : ~0u);
     if (!vectors) return 0;
-    masked = true;
-    io.write(kDbiMsiMask, ~0u);
+    const bool maskData = (vectors & ~kMsiVectorMaskMhi) != 0;
+    if (maskData && !masked) {
+      masked = true;
+      io.write(kDbiMsiMask, ~kMsiVectorMaskMhi);
+    }
     io.write(kDbiMsiStatus, vectors);
-    (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
+    (void)io.read(maskData ? kDbiMsiMask : kDbiMsiStatus);   // a level line: down before the end of the interrupt
     ++taken;
-    if (vectors & ((1u << kMsiVectorCe) - 1)) ++takenMhi;
+    if (vectors & kMsiVectorMaskMhi) ++takenMhi;
     if (vectors & 1u << kMsiVectorCe) ++takenCe;
     if (vectors & 1u << kMsiVectorDp) ++takenDp;
     return vectors;

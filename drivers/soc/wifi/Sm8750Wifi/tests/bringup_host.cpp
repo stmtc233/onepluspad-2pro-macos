@@ -1205,6 +1205,50 @@ static void testMsi()
     CHECK(!msiEnable(m, rd, wr, 0, 0x1000, 1) && m.why);
     CHECK(!msiEnable(m, rd, wr, 0x50, 0x1000, 1) && m.why && c.writes.empty());
   }
+  {   // Multi-MSI: MMC=5 (32 capable), want 16, aligned data 0 -> MME=4 (16 vectors, multiVector=true).
+    Config c;
+    c.regs[0x04] = 0x00100006u;
+    c.regs[0x50] = 0x05u | 0x70u << 8 | uint32_t(0x000au | kMsiCtl64 | kMsiCtlMask) << 16;   // MMC=5 (32 vectors)
+    auto rd = [&](uint32_t o) { return c.read(o); };
+    auto wr = [&](uint32_t o, uint32_t v) { c.write(o, v); };
+    MsiSetup m;
+    CHECK(msiEnable(m, rd, wr, 0x50, 0x20708000ull, 0, kMsiVectorsWanted));
+    CHECK(m.enabled && m.mmc == 5 && m.mme == 4 && m.vectors == 16 && m.multiVector);
+    CHECK((m.ctl & kMsiCtlMmeMask) == (4u << kMsiCtlMmeShift));
+  }
+  {   // Multi-MSI clamped by MMC=3 (8 capable) -> MME=3 (8 vectors, multiVector=false when 16 requested).
+    Config c;
+    c.regs[0x04] = 0x00100006u;
+    c.regs[0x50] = 0x05u | 0x70u << 8 | uint32_t(0x0006u | kMsiCtl64 | kMsiCtlMask) << 16;   // MMC=3 (8 vectors)
+    auto rd = [&](uint32_t o) { return c.read(o); };
+    auto wr = [&](uint32_t o, uint32_t v) { c.write(o, v); };
+    MsiSetup m;
+    CHECK(msiEnable(m, rd, wr, 0x50, 0x20708000ull, 0, kMsiVectorsWanted));
+    CHECK(m.enabled && m.mmc == 3 && m.mme == 3 && m.vectors == 8 && !m.multiVector);
+    CHECK((m.ctl & kMsiCtlMmeMask) == (3u << kMsiCtlMmeShift));
+  }
+  {   // Reserved MMC=6 -> safely falls back to single vector (MME=0).
+    Config c;
+    c.regs[0x04] = 0x00100006u;
+    c.regs[0x50] = 0x05u | 0x70u << 8 | uint32_t(0x000cu | kMsiCtl64 | kMsiCtlMask) << 16;   // MMC=6 (reserved)
+    auto rd = [&](uint32_t o) { return c.read(o); };
+    auto wr = [&](uint32_t o, uint32_t v) { c.write(o, v); };
+    MsiSetup m;
+    CHECK(msiEnable(m, rd, wr, 0x50, 0x20708000ull, 0, kMsiVectorsWanted));
+    CHECK(m.enabled && m.mmc == 0 && m.mme == 0 && m.vectors == 1 && !m.multiVector);
+    CHECK((m.ctl & kMsiCtlMmeMask) == 0);
+  }
+  {   // Unaligned base data (3) with MMC=5 -> safely falls back to single vector (MME=0).
+    Config c;
+    c.regs[0x04] = 0x00100006u;
+    c.regs[0x50] = 0x05u | 0x70u << 8 | uint32_t(0x000au | kMsiCtl64 | kMsiCtlMask) << 16;   // MMC=5 (32 vectors)
+    auto rd = [&](uint32_t o) { return c.read(o); };
+    auto wr = [&](uint32_t o, uint32_t v) { c.write(o, v); };
+    MsiSetup m;
+    CHECK(msiEnable(m, rd, wr, 0x50, 0x20708000ull, 3, kMsiVectorsWanted));
+    CHECK(m.enabled && m.mmc == 5 && m.mme == 0 && m.vectors == 1 && !m.multiVector);
+    CHECK((m.ctl & kMsiCtlMmeMask) == 0);
+  }
 }
 
 static void testRasDes()

@@ -98,6 +98,20 @@ static void receiver()
   }
   CHECK(r.takenMhi == 3 && r.takenCe == 1);
 
+  // MHI control vectors (0..2) stay unmasked while CE/DP data vectors are masked.
+  c.msi(kPage, kMsiVectorDp);
+  CHECK(r.take(io) == (1u << kMsiVectorDp) && r.masked && c.mask == ~kMsiVectorMaskMhi && !c.line());
+  c.msi(kPage, kMsiVectorCe);
+  CHECK(!c.line());   // data vector stays masked until arm()
+  c.msi(kPage, 1u);   // ER0 MHI control vector must raise line immediately
+  CHECK(c.line());
+  CHECK(r.take(io) == (1u << 1u) && r.takenMhi == 4 && r.masked && c.mask == ~kMsiVectorMaskMhi && !c.line());
+  r.arm(io);
+  CHECK(c.line() && c.mask == 0);
+  CHECK(r.take(io) == (1u << kMsiVectorCe) && !c.line());
+  r.arm(io);
+  CHECK(!c.line());
+
   // the radio goes off with an MSI on its way: the line is down, and nothing touches the controller any more
   c.msi(kPage, kMsiVectorCe);
   r.stop(io);

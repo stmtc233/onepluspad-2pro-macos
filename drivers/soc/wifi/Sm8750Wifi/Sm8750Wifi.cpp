@@ -1012,11 +1012,17 @@ struct PciePmShadow {
   uint32_t planned = 0, ce = 0, dp = 0;
 };
 
+struct PciePmDiag {
+  uint32_t msiVectors = 0, postResetLinkSta = 0;
+  bool msiMulti = false;
+};
+
 // Read-only PCIe PM capability snapshot and live sysctl state.
 IOLock *gPciePmLock;
 bool gPciePmLive;
 PciePmState gPciePm;
 PciePmShadow gPciePmShadow;
+PciePmDiag gPciePmDiag;
 struct sysctl_oid gOidPciePm;
 
 void pciePmNoteShadow(uint32_t planned, uint32_t ce, uint32_t dp)
@@ -1027,12 +1033,30 @@ void pciePmNoteShadow(uint32_t planned, uint32_t ce, uint32_t dp)
   IOLockUnlock(gPciePmLock);
 }
 
+void pciePmNoteMsi(uint32_t vectors, bool multi)
+{
+  if (!gPciePmLock) return;
+  IOLockLock(gPciePmLock);
+  gPciePmDiag.msiVectors = vectors;
+  gPciePmDiag.msiMulti = multi;
+  IOLockUnlock(gPciePmLock);
+}
+
+void pciePmNotePostResetLink(uint32_t linkCtlSta)
+{
+  if (!gPciePmLock) return;
+  IOLockLock(gPciePmLock);
+  gPciePmDiag.postResetLinkSta = linkCtlSta;
+  IOLockUnlock(gPciePmLock);
+}
+
 void pciePmClose()
 {
   if (!gPciePmLock) return;
   IOLockLock(gPciePmLock);
   gPciePmLive = false;
   gPciePmShadow = {};
+  gPciePmDiag = {};
   IOLockUnlock(gPciePmLock);
 }
 
@@ -1872,10 +1896,12 @@ bool irqOpen(const LinkState &link)
     note("level 4: interrupts: SPI %u attached: %#x, readback %#x, router %#llx", kMsiSpi, rc, gMsiLine.readback,
          (unsigned long long)gMsiLine.router);
   }
-  const bool on = msiEnable(gMsi, cfgRd, msiWr, link.endpointMsiCap, bus, kMsiVectorMhi);
-  note("level 4: interrupts: the endpoint's MSI: cap %#x control %04x -> %04x (%s addresses), address %08x:%08x data %04x, command "
-       "%08x: %s; PARF's gate %08x",
-       gMsi.cap, gMsi.ctlBefore, gMsi.ctl, gMsi.is64 ? "64-bit" : "32-bit", gMsi.addressHi, gMsi.addressLo, gMsi.data, gMsi.command,
+  const bool on = msiEnable(gMsi, cfgRd, msiWr, link.endpointMsiCap, bus, kMsiVectorMhi, kMsiVectorsWanted);
+  pciePmNoteMsi(gMsi.vectors, gMsi.multiVector);
+  note("level 4: interrupts: the endpoint's MSI: cap %#x control %04x -> %04x (%s addresses), address %08x:%08x data %04x, "
+       "vectors=%u (mmc=%u mme=%u multi=%u), command %08x: %s; PARF's gate %08x",
+       gMsi.cap, gMsi.ctlBefore, gMsi.ctl, gMsi.is64 ? "64-bit" : "32-bit", gMsi.addressHi, gMsi.addressLo, gMsi.data,
+       gMsi.vectors, unsigned(gMsi.mmc), unsigned(gMsi.mme), gMsi.multiVector ? 1u : 0u, gMsi.command,
        on ? "on" : gMsi.why, hwRead(nullptr, kWinParf, kParfIntAllMask));
   return true;
 }
@@ -2333,6 +2359,11 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
       if (gPciePm.valid && !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) && !gUserControl.radioStop())
         gPciePmLive = true;
       IOLockUnlock(gPciePmLock);
+    }
+    if (link.expCap && gWin[kWinDbi].va) {
+      const uint32_t postLcs = hwRead(nullptr, kWinDbi, link.expCap + kExpLinkCtlSta);
+      pciePmNotePostResetLink(postLcs);
+      note("level 4: post-reset link status %08x (Gen%u x%u)", postLcs, (postLcs >> 16) & 0xfu, (postLcs >> 20) & 0x3fu);
     }
     noteIdentity("after the chip's reset", boot);
   } else {
@@ -4795,8 +4826,8 @@ struct PsState {
 };
 PsState gPs;
 
-// Max formatted length is ~475 B (cached Level 3 caps, all 32-bit counters at UINT32_MAX, shadow counts) + NUL.
-constexpr size_t kPciePmBufBytes = 512;
+// Max formatted length is ~520 B (cached Level 3 caps, UINT32_MAX counters, shadow, msi, post-reset link) + NUL.
+constexpr size_t kPciePmBufBytes = 576;
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
 {
@@ -4823,7 +4854,7 @@ int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e
 }
 
 int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCounters &cnt,
-                 const PciePmShadow &shadow = {})
+                 const PciePmShadow &shadow = {}, const PciePmDiag &diag = {})
 {
   if (!c.valid) return snprintf(line, cap, "valid=0");
   int n = snprintf(line, cap, "valid=1 cached=1 cnt_live=%u pm_ctrl=%08x pm_stts=%08x ",
@@ -4843,8 +4874,17 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCount
           : snprintf(line + n, cap - size_t(n), " cnt=na");
   if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
   n += m;
-  m = snprintf(line + n, cap - size_t(n), " shadow=%u(ce=%u,dp=%u)", shadow.planned, shadow.ce, shadow.dp);
-  return m < 0 ? m : n + m;
+  m = snprintf(line + n, cap - size_t(n), " shadow=%u(ce=%u,dp=%u) msi=%u(multi=%u)",
+               shadow.planned, shadow.ce, shadow.dp, diag.msiVectors, diag.msiMulti ? 1u : 0u);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  if (diag.postResetLinkSta) {
+    m = snprintf(line + n, cap - size_t(n), " post_rst=gen%ux%u",
+                 (diag.postResetLinkSta >> 16) & 0xfu, (diag.postResetLinkSta >> 20) & 0x3fu);
+    if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+    n += m;
+  }
+  return n;
 }
 
 int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -4852,16 +4892,18 @@ int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   PciePmState caps;
   PciePmCounters cnt;
   PciePmShadow shadow;
+  PciePmDiag diag;
   IOLockLock(gPciePmLock);
   caps = gPciePm;
   shadow = gPciePmShadow;
+  diag = gPciePmDiag;
   // Runtime sysctl reads only controller-local kWinMhi counters (pcie-qcom.c:1987-2009);
   // never issues outbound kWinCfg or kWinDbi reads (pcie-designware-host.c:739-748).
   if (gPciePmLive && caps.valid && gWin[kWinMhi].va && pcieAccessible(gHw))
     pciePmSampleCounters(gHw, cnt, true);
   IOLockUnlock(gPciePmLock);
   char line[kPciePmBufBytes];
-  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow);
+  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow, diag);
   if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
   return SYSCTL_OUT(req, line, size_t(n) + 1);
 }

@@ -133,8 +133,11 @@ constexpr uint32_t kMsiSpi = 141;
 // The wrapper's gate in front of the eight lines: these bits of PARF_INT_ALL_MASK let them through (pcie-qcom.c
 // PARF_INT_MSI_DEV_0_7; the register is non-sticky, so it is written after each reset of the controller).
 constexpr uint32_t kParfIntMsiLines = 0xffu << 23;
-// The vectors, at ath12k's bases (wifi7/pci.c): MHI's from 0 (BHI, then its two event rings), the copy engine, the data path.
+// The vectors, at ath12k's bases (linux-sm8750@e87020348141 ath12k/wifi7/pci.c:48-54):
+// 0..2 MHI (BHI, ER0, ER1), 3..7 CE, 8..15 DP.
 constexpr uint32_t kMsiVectorMhi = 0, kMsiVectorCe = 3, kMsiVectorDp = 8;
+constexpr uint32_t kMsiVectorsWanted = 16;
+constexpr uint32_t kMsiVectorMaskMhi = (1u << kMsiVectorCe) - 1u;
 
 // ---- the WCN7860 PMU's supplies and the PHY's (DT), as RPMh VRM resources (cmd-db name) and the PMIC peripheral behind them ----
 // The PMIC is pmic-id letter - 'a' = SPMI SID (b 1, d 3, f 5, g 6, i 8; PAGANI's PPIDs agree). SMPS n is peripheral page
@@ -333,10 +336,12 @@ constexpr uint32_t kStatusErrorBits = 0xf8000000u, kExtCapStart = 0x100, kExtCap
 constexpr uint32_t kDbiIoBaseLimit = 0x1c, kDbiPrefBaseLimit = 0x24, kDbiPrefBaseHi = 0x28, kDbiPrefLimitHi = 0x2c,
                    kDbiIoUpper = 0x30;
 constexpr uint32_t kIoWindowClosed = 0x000000f0u, kPrefWindowClosed = 0x0000fff0u, kIoUpperDisabled = 0x0000ffffu;
-// The MSI capability (PCI): message control in the upper half of +0 (bit 0 enable, 3:1 vectors capable, 6:4 vectors enabled, 7
-// 64-bit addresses, 8 per-vector masking), the address at +4 (+8 the high half when 64-bit), the data at +8 or +0xc, the mask at
-// +0xc or +0x10. Command bit 10 disables INTx, as the host does when it enables MSI.
-constexpr uint32_t kMsiCtlEnable = 1u << 0, kMsiCtlMmeMask = 7u << 4, kMsiCtl64 = 1u << 7, kMsiCtlMask = 1u << 8;
+// The MSI capability (PCI; linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:315-320):
+// message control in the upper half of +0 (bit 0 enable, 3:1 MMC vectors capable, 6:4 MME vectors enabled,
+// 7 64-bit addresses, 8 per-vector masking), the address at +4 (+8 high when 64-bit), data at +8 or +0xc,
+// mask at +0xc or +0x10. Command bit 10 disables INTx, as the host does when it enables MSI.
+constexpr uint32_t kMsiCtlEnable = 1u << 0, kMsiCtlMmcShift = 1, kMsiCtlMmcMask = 7u << 1,
+                   kMsiCtlMmeShift = 4, kMsiCtlMmeMask = 7u << 4, kMsiCtl64 = 1u << 7, kMsiCtlMask = 1u << 8;
 constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // The DesignWare controller's RAS DES event counters (a vendor-specific extended capability, ID 0x000b, whose header at +4 says
 // ID 2, revision 4 on Qualcomm's controllers; Ubuntu's pcie-designware-debugfs.c is read for the facts only): the counter control

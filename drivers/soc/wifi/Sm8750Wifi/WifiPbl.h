@@ -102,12 +102,16 @@ inline void chipPowerOnReset(const ChipIo &io, Delay delayMs, uint32_t bhiOff, C
 // ------------------------------------------------------------------------------------------------- the endpoint's MSI
 struct MsiSetup {
   uint32_t cap = 0, ctlBefore = 0, ctl = 0, addressLo = 0, addressHi = 0, data = 0, command = 0;
-  bool is64 = false, enabled = false;
+  uint8_t mmc = 0, mme = 0;
+  uint32_t vectors = 0;
+  bool is64 = false, enabled = false, multiVector = false;
   const char *why = nullptr;   // why it was not enabled
 };
 // rd/wr reach the endpoint's configuration space (dword offsets). cap is the MSI capability level 3 found (0: none).
+// wantVectors requests up to that power-of-two count capped by MMC and aligned with base data (PCIe r6.0 §7.7.1.2).
 template <class Read, class Write>
-inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint16_t data)
+inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint16_t data,
+                      uint32_t wantVectors = 1)
 {
   renew(m);
   m.cap = cap;
@@ -117,14 +121,24 @@ inline bool msiEnable(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t add
   m.ctlBefore = head >> 16;
   m.is64 = (m.ctlBefore & kMsiCtl64) != 0;
   if ((address & 3) || (!m.is64 && (address >> 32))) return m.why = "the address does not fit the capability", false;
+  // Encodings 6 and 7 are reserved (PCIe r6.0 §7.7.1.2): fall back to single-vector (0).
+  const uint32_t rawMmc = (m.ctlBefore & kMsiCtlMmcMask) >> kMsiCtlMmcShift;
+  m.mmc = uint8_t(rawMmc <= 5u ? rawMmc : 0u);
+  uint32_t mme = 0;
+  while (mme < m.mmc && (1u << (mme + 1u)) <= wantVectors) ++mme;
+  if ((data & ((1u << mme) - 1u)) != 0) mme = 0;
   wr(cap, (head & 0xffffu) | (m.ctlBefore & ~(kMsiCtlEnable | kMsiCtlMmeMask)) << 16);   // off while it is programmed
   wr(cap + 4, uint32_t(address));
   if (m.is64) wr(cap + 8, uint32_t(address >> 32));
   wr(cap + (m.is64 ? 0xc : 8), data);
   if (m.ctlBefore & kMsiCtlMask) wr(cap + (m.is64 ? 0x10 : 0xc), 0);   // no vector masked
   wr(0x04, (rd(0x04) & 0xffffu) | kCommandIntxDisable);                 // INTx off; the status half is write-one-to-clear: 0
-  wr(cap, (head & 0xffffu) | ((m.ctlBefore & ~kMsiCtlMmeMask) | kMsiCtlEnable) << 16);   // one vector, on
+  wr(cap, (head & 0xffffu) | ((m.ctlBefore & ~kMsiCtlMmeMask) | (mme << kMsiCtlMmeShift) | kMsiCtlEnable) << 16);
   m.ctl = rd(cap) >> 16;
+  const uint32_t rbMme = (m.ctl & kMsiCtlMmeMask) >> kMsiCtlMmeShift;
+  m.mme = uint8_t(rbMme);
+  m.vectors = rbMme <= 5u ? (1u << rbMme) : 0u;
+  m.multiVector = (wantVectors > 1u && m.vectors >= wantVectors);
   m.addressLo = rd(cap + 4);
   m.addressHi = m.is64 ? rd(cap + 8) : 0;
   m.data = rd(cap + (m.is64 ? 0xc : 8)) & 0xffffu;
