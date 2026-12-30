@@ -885,7 +885,7 @@ struct PciePmEnd {
   bool hasDev2 = false;
   uint8_t expVer = 0;
   uint32_t expCap = 0;
-  uint32_t linkCap = 0, linkCtlSta = 0, devCap2 = 0, devCtl2 = 0;
+  uint32_t devCap = 0, linkCap = 0, linkCtlSta = 0, devCap2 = 0, devCtl2 = 0;
   uint32_t l1ssCapOff = 0, l1ssCap = 0, l1ssCtl1 = 0, l1ssCtl2 = 0;
 };
 
@@ -898,6 +898,15 @@ struct PciePmState {
 struct PciePmCounters {
   bool live = false;
   uint32_t cntL0s = 0, cntL1 = 0, cntL1Sub1 = 0, cntL1Sub2 = 0, cntL2 = 0;
+};
+
+struct PciePmConfig {
+  bool ccc = false;
+  bool ltr = false;
+  bool l1LatencyOk = false;
+  bool l1 = false;
+  bool clkPm = false;
+  bool retrainFailed = false;
 };
 
 // Walk a PCIe extended capability list starting at 0x100 within [0x100, limit).
@@ -927,14 +936,19 @@ inline void pciePmProbeEnd(const Hw &hw, unsigned win, uint32_t expCap, uint32_t
   if (expCap >= 0x40 && !(expCap & 3u) && expCap + kExpLinkCtlSta + 4 <= stdLimit) {
     const uint32_t expHdr = rd(hw, win, expCap);
     if (expHdr && expHdr != 0xffffffffu) {
-      out.expCap = expCap;
-      out.expVer = uint8_t((expHdr >> 16) & kExpFlagsVersMask);
-      out.linkCap = rd(hw, win, expCap + kExpLinkCap);
-      out.linkCtlSta = rd(hw, win, expCap + kExpLinkCtlSta);
-      if (out.expVer >= 2 && expCap + kExpDevCtl2 + 4 <= stdLimit) {
-        out.hasDev2 = true;
-        out.devCap2 = rd(hw, win, expCap + kExpDevCap2);
-        out.devCtl2 = rd(hw, win, expCap + kExpDevCtl2);
+      const uint32_t devCap = rd(hw, win, expCap + kExpDevCap);
+      const uint32_t linkCap = rd(hw, win, expCap + kExpLinkCap);
+      if (devCap != 0xffffffffu && linkCap != 0xffffffffu) {
+        out.expCap = expCap;
+        out.expVer = uint8_t((expHdr >> 16) & kExpFlagsVersMask);
+        out.devCap = devCap;
+        out.linkCap = linkCap;
+        out.linkCtlSta = rd(hw, win, expCap + kExpLinkCtlSta);
+        if (out.expVer >= 2 && expCap + kExpDevCtl2 + 4 <= stdLimit) {
+          out.hasDev2 = true;
+          out.devCap2 = rd(hw, win, expCap + kExpDevCap2);
+          out.devCtl2 = rd(hw, win, expCap + kExpDevCtl2);
+        }
       }
     }
   }
@@ -972,6 +986,165 @@ inline void pciePmSampleCounters(const Hw &hw, PciePmCounters &out, bool haveMhi
   out.cntL1Sub2 = rd(hw, kWinMhi, kParfDebugCntL1SubL2);
   out.cntL2 = rd(hw, kWinMhi, kParfDebugCntL2);
   out.live = true;
+}
+
+// Convert L1 exit latency encoding to ns (linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:496-503).
+inline uint32_t pciePmCalcL1LatencyNs(uint32_t encoding)
+{
+  return encoding == 0x7u ? 65000u : (1000u << encoding);
+}
+
+// Convert L1 acceptable latency encoding to ns (linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:506-511).
+inline uint32_t pciePmCalcL1AcceptableNs(uint32_t encoding)
+{
+  return encoding == 0x7u ? 0xffffffffu : (1000u << encoding);
+}
+
+// Direct RP<->EP L1 acceptable-latency check (0 switches; aspm.c:608-674).
+inline bool pciePmL1LatencyOk(uint32_t rpLinkCap, uint32_t epLinkCap, uint32_t epDevCap)
+{
+  if (rpLinkCap == 0xffffffffu || epLinkCap == 0xffffffffu || epDevCap == 0xffffffffu) return false;
+  const uint32_t rpExit = pciePmCalcL1LatencyNs((rpLinkCap & kExpLinkCapL1ElMask) >> kExpLinkCapL1ElShift);
+  const uint32_t epExit = pciePmCalcL1LatencyNs((epLinkCap & kExpLinkCapL1ElMask) >> kExpLinkCapL1ElShift);
+  const uint32_t acceptable = pciePmCalcL1AcceptableNs((epDevCap & kExpDevCapL1Mask) >> kExpDevCapL1Shift);
+  return (rpExit > epExit ? rpExit : epExit) <= acceptable;
+}
+
+// Modify LinkCtl while keeping RW1C upper 16 bits (LBMS/LABS) clear; aborts on 0xffffffff readback.
+inline bool pciePmWriteLinkCtl(const Hw &hw, unsigned win, uint32_t expCap, uint32_t clearMask, uint32_t setMask,
+                               const char *what)
+{
+  using namespace detail;
+  const uint32_t cur = rd(hw, win, expCap + kExpLinkCtlSta);
+  if (cur == 0xffffffffu) return false;
+  wr(hw, win, expCap + kExpLinkCtlSta, ((cur & kExpLinkCtlMask) & ~clearMask) | setMask, what);
+  return true;
+}
+
+// Wait for Link Training (LT) to clear; optionally confirm DLLLA when RP advertises DLLLARC
+// (linux-sm8750@e87020348141 drivers/pci/pci.c:4627-4633, 1 ms poll up to 1000 ms).
+inline bool pciePmWaitLinkTrainDone(const Hw &hw, uint32_t rpExpCap, uint32_t rpLinkCap = 0)
+{
+  using namespace detail;
+  const bool checkDllla = (rpLinkCap & kExpLinkCapDllla) != 0;
+  for (unsigned i = 0; i < kLinkRetrainMs; ++i) {
+    const uint32_t v = rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta);
+    if (v == 0xffffffffu) return false;
+    if (!(v & kExpLinkStaLt) && (!checkDllla || (v & kExpLinkStaDllla))) return true;
+    if (hw.msleep) hw.msleep(hw.ctx, 1);   // drivers/pci/pci.c:4632 (msleep(1))
+  }
+  const uint32_t v = rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta);
+  return v != 0xffffffffu && !(v & kExpLinkStaLt) && (!checkDllla || (v & kExpLinkStaDllla));
+}
+
+// Retrain the link after Common Clock changes (linux-sm8750@e87020348141 drivers/pci/pci.c:4655-4701).
+inline bool pciePmRetrainLink(const Hw &hw, uint32_t rpExpCap, uint32_t rpLinkCap)
+{
+  using namespace detail;
+  if (!pciePmWaitLinkTrainDone(hw, rpExpCap, 0)) return false;
+  if (!pciePmWriteLinkCtl(hw, kWinDbi, rpExpCap, 0, kExpLinkCtlRl, "RP LinkCtl: retrain link")) return false;
+  const bool ok = pciePmWaitLinkTrainDone(hw, rpExpCap, rpLinkCap);
+  const uint32_t cur = rd(hw, kWinDbi, rpExpCap + kExpLinkCtlSta);
+  if (cur != 0xffffffffu) {
+    wr(hw, kWinDbi, rpExpCap + kExpLinkCtlSta, ((cur & kExpLinkCtlMask) & ~kExpLinkCtlRl) | kExpLinkStaLbms,
+       "RP LinkSta: clear LBMS");
+  }
+  return ok;
+}
+
+// Disable Clock PM and ASPM in strict downstream-then-upstream order
+// (PCIe Base Spec r6.0 §7.5.3.7; linux-sm8750@e87020348141 drivers/pci/pcie/aspm.c:1087-1097).
+inline void pciePmDisableAspm(const Hw &hw, const PciePmState &caps)
+{
+  if (!hw.read || !hw.write || !caps.valid) return;
+  if (caps.endpoint.expCap) {
+    (void)pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlClkReqEn, 0, "EP LinkCtl: Clock PM off");
+    (void)pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, 0, "EP LinkCtl: ASPM off");
+  }
+  if (caps.root.expCap)
+    (void)pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, 0, "RP LinkCtl: ASPM off");
+}
+
+// Level 3 post-probe / pre-MHI setup: keep ASPM disabled during FW download (ath12k/pci.c:911-928,1519),
+// enable Common Clock + retrain (aspm.c:409-475), and enable LTR RC->EP (PCIe Base Spec r6.0 §6.18).
+// Leaves L1SS_CTL1/CTL2 untouched.
+inline void pciePmConfigureBoot(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg)
+{
+  using namespace detail;
+  renew(cfg);
+  if (!hw.read || !hw.write || !caps.valid || !caps.root.expCap || !caps.endpoint.expCap) return;
+  pciePmDisableAspm(hw, caps);
+
+  const uint32_t rpLs = rd(hw, kWinDbi, caps.root.expCap + kExpLinkCtlSta);
+  const uint32_t epLs = rd(hw, kWinCfg, caps.endpoint.expCap + kExpLinkCtlSta);
+  if (rpLs == 0xffffffffu || epLs == 0xffffffffu) return;
+  if ((rpLs & kExpLinkStaSlc) && (epLs & kExpLinkStaSlc)) {
+    const uint32_t oldEpCcc = epLs & kExpLinkCtlCcc;
+    const uint32_t oldRpCcc = rpLs & kExpLinkCtlCcc;
+    if (oldEpCcc && oldRpCcc) {
+      cfg.ccc = true;
+    } else {
+      if (!pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, 0, kExpLinkCtlCcc, "EP LinkCtl: Common Clock on") ||
+          !pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, 0, kExpLinkCtlCcc, "RP LinkCtl: Common Clock on")) {
+        cfg.retrainFailed = true;
+      } else if (pciePmRetrainLink(hw, caps.root.expCap, caps.root.linkCap)) {
+        cfg.ccc = true;
+      } else {
+        cfg.retrainFailed = true;
+        (void)pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlCcc, oldEpCcc, "EP LinkCtl: restore Common Clock");
+        (void)pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlCcc, oldRpCcc, "RP LinkCtl: restore Common Clock");
+      }
+    }
+  }
+
+  if (!cfg.retrainFailed && caps.root.hasDev2 && caps.endpoint.hasDev2 &&
+      (caps.root.devCap2 & kExpDevCap2Ltr) && (caps.endpoint.devCap2 & kExpDevCap2Ltr)) {
+    const uint32_t rpDc2 = rd(hw, kWinDbi, caps.root.expCap + kExpDevCtl2);
+    const uint32_t epDc2 = rd(hw, kWinCfg, caps.endpoint.expCap + kExpDevCtl2);
+    if (rpDc2 != 0xffffffffu && epDc2 != 0xffffffffu) {
+      wr(hw, kWinDbi, caps.root.expCap + kExpDevCtl2, (rpDc2 & kExpDevCtl2Mask) | kExpDevCtl2LtrEn, "RP DevCtl2: LTR on");
+      wr(hw, kWinCfg, caps.endpoint.expCap + kExpDevCtl2, (epDc2 & kExpDevCtl2Mask) | kExpDevCtl2LtrEn, "EP DevCtl2: LTR on");
+      const uint32_t rpRb = rd(hw, kWinDbi, caps.root.expCap + kExpDevCtl2);
+      const uint32_t epRb = rd(hw, kWinCfg, caps.endpoint.expCap + kExpDevCtl2);
+      cfg.ltr = (rpRb != 0xffffffffu && epRb != 0xffffffffu &&
+                 (rpRb & kExpDevCtl2LtrEn) && (epRb & kExpDevCtl2LtrEn));
+    }
+  }
+}
+
+// Level 6 post-CE setup (ath12k/pci.c:1159-1174): enable ASPM L1 only (L0s off, L1SS untouched) in RC->EP order
+// (PCIe Base Spec r6.0 §7.5.3.7; aspm.c:1087-1104) after multi-MSI and acceptable-latency gates pass.
+inline void pciePmEnableL1(const Hw &hw, const PciePmState &caps, PciePmConfig &cfg, bool multiVector)
+{
+  using namespace detail;
+  if (!hw.read || !hw.write || !caps.valid || !caps.root.expCap || !caps.endpoint.expCap) return;
+  if (!multiVector || cfg.retrainFailed) return;
+  if (!(caps.root.linkCap & kExpLinkCapAspmL1) || !(caps.endpoint.linkCap & kExpLinkCapAspmL1)) return;
+  cfg.l1LatencyOk = pciePmL1LatencyOk(caps.root.linkCap, caps.endpoint.linkCap, caps.endpoint.devCap);
+  if (!cfg.l1LatencyOk) return;
+  if (!pciePmWriteLinkCtl(hw, kWinDbi, caps.root.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "RP LinkCtl: ASPM L1 on") ||
+      !pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, kExpLinkCtlAspmMask, kExpLinkCtlAspmL1, "EP LinkCtl: ASPM L1 on")) {
+    cfg.l1 = false;
+    return;
+  }
+  const uint32_t rpRb = rd(hw, kWinDbi, caps.root.expCap + kExpLinkCtlSta);
+  const uint32_t epRb = rd(hw, kWinCfg, caps.endpoint.expCap + kExpLinkCtlSta);
+  if (rpRb == 0xffffffffu || epRb == 0xffffffffu) {
+    cfg.l1 = false;
+    return;
+  }
+  if ((rpRb & kExpLinkCtlAspmMask) != kExpLinkCtlAspmL1 || (epRb & kExpLinkCtlAspmMask) != kExpLinkCtlAspmL1) {
+    pciePmDisableAspm(hw, caps);
+    cfg.l1 = false;
+    return;
+  }
+  cfg.l1 = true;
+  if (caps.endpoint.linkCap & kExpLinkCapClkPm) {
+    if (pciePmWriteLinkCtl(hw, kWinCfg, caps.endpoint.expCap, 0, kExpLinkCtlClkReqEn, "EP LinkCtl: Clock PM on")) {
+      const uint32_t epClk = rd(hw, kWinCfg, caps.endpoint.expCap + kExpLinkCtlSta);
+      cfg.clkPm = (epClk != 0xffffffffu && (epClk & kExpLinkCtlClkReqEn) != 0);
+    }
+  }
 }
 
 }  // namespace sm8750wifi

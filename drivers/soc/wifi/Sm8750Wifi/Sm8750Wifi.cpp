@@ -45,6 +45,7 @@
 // window, instead of the bypass bank of level 3: the only way to hand this chip a 32-bit address, since piano's XNU memory is all
 // above 4 GiB), sm8750-wifi-mode=1 (level 5 also sends the firmware's options, the host's copy-engine configuration and the mode,
 // which is level 6's doorway), sm8750-wifi-shadow=0 (disable the shadow register list and BAR0 shadow doorbells),
+// sm8750-wifi-aspm=0 (disable PCIe Common Clock, LTR, and ASPM L1; default 1 when multi-MSI is active),
 // sm8750-wifi-wmitimeout=MS (the deadline of each level 6 step, default 10000), sm8750-wifi-scanwait=MS (how long the scan itself
 // may take, default 12000), sm8750-wifi-l6pre=N (the radio's set-up between the firmware's ready event and level 6's virtual
 // device, default 0x3f = 63: bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list of its regulatory event,
@@ -142,7 +143,7 @@ namespace {
 struct Args {
   uint32_t level, spmi, smmu, cmddb, hwcg, delay, repeat, samples;
   uint32_t gen, physeq, rcg, blind, release, stop, dmaMib, fwTimeoutMs;
-  uint32_t iova, mode, shadow, qmiTimeoutMs;
+  uint32_t iova, mode, shadow, aspm, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, ctxearly, ras;
@@ -199,6 +200,7 @@ void readArgs()
   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
   gArgs.mode = bootArg("sm8750-wifi-mode", gArgs.level >= 6 ? 1 : 0);
   gArgs.shadow = bootArg("sm8750-wifi-shadow", 1);
+  gArgs.aspm = bootArg("sm8750-wifi-aspm", 1);
   gArgs.qmiTimeoutMs = bootArg("sm8750-wifi-qmitimeout", kWlfwTimeoutMs);
   if (gArgs.qmiTimeoutMs < 1000 || gArgs.qmiTimeoutMs > 60000) gArgs.qmiTimeoutMs = kWlfwTimeoutMs;
   gArgs.wmiTimeoutMs = bootArg("sm8750-wifi-wmitimeout", kWmiTimeoutMs);
@@ -1013,14 +1015,15 @@ struct PciePmShadow {
 };
 
 struct PciePmDiag {
-  uint32_t msiVectors = 0, postResetLinkSta = 0;
+  uint32_t msiVectors = 0, postResetLinkSta = 0, postAspmLinkSta = 0;
   bool msiMulti = false;
 };
 
-// Read-only PCIe PM capability snapshot and live sysctl state.
+// PCIe PM capability snapshot, runtime config state, and live sysctl state.
 IOLock *gPciePmLock;
 bool gPciePmLive;
 PciePmState gPciePm;
+PciePmConfig gPciePmCfg;
 PciePmShadow gPciePmShadow;
 PciePmDiag gPciePmDiag;
 struct sysctl_oid gOidPciePm;
@@ -1055,6 +1058,7 @@ void pciePmClose()
   if (!gPciePmLock) return;
   IOLockLock(gPciePmLock);
   gPciePmLive = false;
+  renew(gPciePmCfg);
   gPciePmShadow = {};
   gPciePmDiag = {};
   IOLockUnlock(gPciePmLock);
@@ -1374,10 +1378,26 @@ void linkDownClose()
   IOSimpleLockUnlockEnableInterrupt(gGlobalLock, was);
 }
 
+void pciePmShutdown()
+{
+  if (!gPciePmLock) return;
+  IOLockLock(gPciePmLock);
+  if (gPciePmLive && gPciePm.valid && (gPciePmCfg.l1 || gPciePmCfg.clkPm) &&
+      !__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) && gWin[kWinDbi].va && gWin[kWinCfg].va && pcieAccessible(gHw)) {
+    const uint32_t dbg1 = hwRead(nullptr, kWinDbi, kPortDebug1);
+    if (dbg1 != 0xffffffffu && (dbg1 & kPortDebug1LinkUp)) pciePmDisableAspm(gHw, gPciePm);
+  }
+  gPciePmLive = false;
+  renew(gPciePmCfg);
+  gPciePmShadow = {};
+  gPciePmDiag = {};
+  IOLockUnlock(gPciePmLock);
+}
+
 void chipSafeOff(PowerState &power, const Options &opt)
 {
+  pciePmShutdown();
   linkDownClose();
-  pciePmClose();
   safeOff(gHw, power, opt);
 }
 
@@ -1400,8 +1420,8 @@ void wcnPut() { (void)wcnPutOwners(); }
 void irqClose();
 PcieSleepState pcieDownNow()
 {
+  pciePmShutdown();
   linkDownClose();
-  pciePmClose();
   irqClose();
   if (gWin[kWinParf].va && pcieAccessible(gHw) &&
       (__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) || (hwRead(nullptr, kWinParf, kParfLtssm) & kParfLtssmFlushMode))) {
@@ -2171,8 +2191,8 @@ void chipQuiesce()
 template <class EndpointOff>
 PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
 {
+  pciePmShutdown();
   linkDownClose();
-  pciePmClose();
   irqClose();
   const bool linkDown = __atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) != 0;
   if (!linkDown) chipQuiesce();
@@ -3354,6 +3374,32 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) posted += cePostRx(gCe, gChipIo, i);
   note("level 6: %u pipes: %u, %u, %u and %u; %u receive buffers posted, %u register writes, %u shadow-bound", kCeHostPipeCount,
        kCeHostPipes[0].pipe, kCeHostPipes[1].pipe, kCeHostPipes[2].pipe, kCeHostPipes[3].pipe, posted, gCe.writes, gCe.shadowed);
+  if (gArgs.aspm && gPciePmLock) {
+    if (!gMsi.multiVector) {
+      note("level 6: leaving PCIe ASPM disabled (multi-MSI not active, vectors=%u)", gMsi.vectors);
+    } else if (!__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE)) {
+      PciePmConfig cfg;
+      uint32_t postAspm = 0;
+      bool ran = false;
+      IOLockLock(gPciePmLock);
+      if (gPciePmLive && gPciePm.valid && !__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) &&
+          gWin[kWinDbi].va && gWin[kWinCfg].va && pcieAccessible(gHw)) {
+        pciePmEnableL1(gHw, gPciePm, gPciePmCfg, gMsi.multiVector);
+        if (!__atomic_load_n(&gLinkDown, __ATOMIC_ACQUIRE) && gLinkState) {
+          pciePmProbe(gHw, *gLinkState, gPciePm);
+          gPciePmDiag.postAspmLinkSta = gPciePm.root.linkCtlSta;
+        }
+        cfg = gPciePmCfg;
+        postAspm = gPciePmDiag.postAspmLinkSta;
+        ran = true;
+      }
+      IOLockUnlock(gPciePmLock);
+      if (ran)
+        note("level 6: PCIe PM: ccc=%u ltr=%u lat=%u l1=%u clkpm=%u rfail=%u link=Gen%u x%u",
+             cfg.ccc, cfg.ltr, cfg.l1LatencyOk, cfg.l1, cfg.clkPm, cfg.retrainFailed,
+             (postAspm >> 16) & 0xfu, (postAspm >> 20) & 0x3fu);
+    }
+  }
   LinkOptions options;
   options.timeoutMs = gArgs.wmiTimeoutMs;
   options.scanWaitMs = gArgs.scanWaitMs;
@@ -4913,8 +4959,8 @@ struct PsState {
 };
 PsState gPs;
 
-// Max formatted length is ~545 B (cached Level 3 caps, UINT32_MAX counters, shadow, msi, post-reset link, link_down) + NUL.
-constexpr size_t kPciePmBufBytes = 608;
+// Max formatted length is ~620 B (cached caps, counters, shadow, msi, post-reset/post-ASPM link, aspm, link_down) + NUL.
+constexpr size_t kPciePmBufBytes = 768;
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
 {
@@ -4941,7 +4987,8 @@ int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e
 }
 
 int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCounters &cnt,
-                 const PciePmShadow &shadow = {}, const PciePmDiag &diag = {}, uint32_t linkDowns = 0)
+                 const PciePmShadow &shadow = {}, const PciePmDiag &diag = {}, uint32_t linkDowns = 0,
+                 const PciePmConfig &cfg = {})
 {
   if (!c.valid) return snprintf(line, cap, "valid=0");
   int n = snprintf(line, cap, "valid=1 cached=1 cnt_live=%u pm_ctrl=%08x pm_stts=%08x ",
@@ -4971,6 +5018,16 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCount
     if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
     n += m;
   }
+  m = snprintf(line + n, cap - size_t(n), " aspm=%u(ccc=%u,ltr=%u,lat=%u,l1=%u,clkpm=%u,rfail=%u)",
+               gArgs.aspm, cfg.ccc, cfg.ltr, cfg.l1LatencyOk, cfg.l1, cfg.clkPm, cfg.retrainFailed);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  if (diag.postAspmLinkSta) {
+    m = snprintf(line + n, cap - size_t(n), " post_aspm=gen%ux%u",
+                 (diag.postAspmLinkSta >> 16) & 0xfu, (diag.postAspmLinkSta >> 20) & 0x3fu);
+    if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+    n += m;
+  }
   m = snprintf(line + n, cap - size_t(n), " link_down=%u", linkDowns);
   return m < 0 ? m : n + m;
 }
@@ -4981,18 +5038,20 @@ int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   PciePmCounters cnt;
   PciePmShadow shadow;
   PciePmDiag diag;
+  PciePmConfig cfg;
   const uint32_t linkDowns = __atomic_load_n(&gLinkDownCount, __ATOMIC_RELAXED);
   IOLockLock(gPciePmLock);
   caps = gPciePm;
   shadow = gPciePmShadow;
   diag = gPciePmDiag;
+  cfg = gPciePmCfg;
   // Runtime sysctl reads only controller-local kWinMhi counters (pcie-qcom.c:1987-2009);
   // never issues outbound kWinCfg or kWinDbi reads (pcie-designware-host.c:739-748).
   if (gPciePmLive && caps.valid && gWin[kWinMhi].va && pcieAccessible(gHw))
     pciePmSampleCounters(gHw, cnt, true);
   IOLockUnlock(gPciePmLock);
   char line[kPciePmBufBytes];
-  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow, diag, linkDowns);
+  const int n = formatPciePm(line, sizeof line, caps, cnt, shadow, diag, linkDowns, cfg);
   if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
   return SYSCTL_OUT(req, line, size_t(n) + 1);
 }
@@ -8760,23 +8819,35 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   if (gPciePmLock) {
     PciePmState snap;
     PciePmCounters cnt;
-    bool stopping = false;
-    IOLockLock(gPciePmLock);
-    stopping = __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) || gUserControl.radioStop();
+    PciePmConfig cfg;
+    bool stopping = __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) || gUserControl.radioStop();
     if (!stopping) {
+      // Probe and configure boot PM outside gPciePmLock so retrain polling never holds the lock.
       pciePmProbe(gHw, link, snap);
-      pciePmSampleCounters(gHw, cnt, gWin[kWinMhi].va != 0);
-      gPciePm = snap;
-      gPciePmLive = snap.valid;
+      if (snap.valid && gArgs.aspm) {
+        pciePmConfigureBoot(gHw, snap, cfg);
+        pciePmProbe(gHw, link, snap);
+        note("level 3: PCIe PM boot: aspm off, ccc=%u ltr=%u rfail=%u link=Gen%u x%u",
+             cfg.ccc, cfg.ltr, cfg.retrainFailed,
+             (snap.root.linkCtlSta >> 16) & 0xfu, (snap.root.linkCtlSta >> 20) & 0x3fu);
+      }
+      IOLockLock(gPciePmLock);
+      stopping = __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) || gUserControl.radioStop();
+      if (!stopping) {
+        pciePmSampleCounters(gHw, cnt, gWin[kWinMhi].va != 0);
+        gPciePm = snap;
+        gPciePmCfg = cfg;
+        gPciePmLive = snap.valid;
+      }
+      IOLockUnlock(gPciePmLock);
     }
-    IOLockUnlock(gPciePmLock);
     if (stopping) {
       (void)stopAsked();
       return kPassEnd;
     }
     if (snap.valid) {
       char pmLine[kPciePmBufBytes];
-      const int n = formatPciePm(pmLine, sizeof pmLine, snap, cnt);
+      const int n = formatPciePm(pmLine, sizeof pmLine, snap, cnt, {}, {}, 0, cfg);
       if (n > 0 && size_t(n) < sizeof pmLine) setProperty("sm8750-wifi-pcie-pm", pmLine);
     }
   }

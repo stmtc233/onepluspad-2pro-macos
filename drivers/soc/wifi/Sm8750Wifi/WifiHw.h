@@ -364,8 +364,20 @@ constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // Group 7 counts TLPs by kind, group 3 errors. Level 4 enables the ones below on both ends of the link before the doorbell and
 // logs how far each moved: whether the chip asked for the image at all, and what the root port answered.
 constexpr uint32_t kExtCapVendor = 0x000b, kRasDesVsecId = 2, kRasDesVsecRev = 4, kRasDesCtrl = 0x08, kRasDesData = 0x0c;
-// PCI Express Capability version and Device Capabilities 2 / Control 2 (linux-sm8750@e87020348141 pci_regs.h:484,665,679).
-constexpr uint32_t kExpFlagsVersMask = 0x000fu, kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28;
+// PCI Express Capability registers and PM bit masks
+// (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:484,503,554-592,665,672,679,687; drivers/pci/pci.h:23).
+constexpr uint32_t kExpFlagsVersMask = 0x000fu, kExpDevCap = 0x04, kExpDevCap2 = 0x24, kExpDevCtl2 = 0x28;
+constexpr uint32_t kExpDevCapL1Shift = 9, kExpDevCapL1Mask = 0x7u << kExpDevCapL1Shift;
+constexpr uint32_t kExpLinkCapAspmL1 = 1u << 11, kExpLinkCapL1ElShift = 15,
+                   kExpLinkCapL1ElMask = 0x7u << kExpLinkCapL1ElShift, kExpLinkCapClkPm = 1u << 18,
+                   kExpLinkCapDllla = 1u << 20;
+// Link Control / Status dword: low 16 bits are LinkCtl, high 16 bits are LinkSta (bits 31:30 are RW1C).
+constexpr uint32_t kExpLinkCtlMask = 0xffffu, kExpLinkCtlAspmMask = 0x3u, kExpLinkCtlAspmL1 = 0x2u,
+                   kExpLinkCtlRl = 1u << 5, kExpLinkCtlCcc = 1u << 6, kExpLinkCtlClkReqEn = 1u << 8;
+constexpr uint32_t kExpLinkStaLt = 1u << 27, kExpLinkStaSlc = 1u << 28, kExpLinkStaDllla = 1u << 29,
+                   kExpLinkStaLbms = 1u << 30;
+constexpr uint32_t kExpDevCap2Ltr = 1u << 11, kExpDevCtl2Mask = 0xffffu, kExpDevCtl2LtrEn = 1u << 10;
+constexpr unsigned kLinkRetrainMs = 1000;   // PCIE_LINK_RETRAIN_TIMEOUT_MS
 // L1 PM Substates Extended Capability (linux-sm8750@e87020348141 include/uapi/linux/pci_regs.h:754,1132,1141,1151).
 constexpr uint32_t kExtCapL1ss = 0x001eu, kL1ssCap = 0x04, kL1ssCtl1 = 0x08, kL1ssCtl2 = 0x0c;
 // Root port DBI resource size is 0xf1d before ELBI at 0x40000f20 (linux-sm8750@e87020348141 sm8750.dtsi:6654-6655);
