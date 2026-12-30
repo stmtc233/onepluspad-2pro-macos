@@ -656,4 +656,182 @@ inline MhiHealth mhiHealth(const MhiIo &io, uint32_t bhiOff)
   return h;
 }
 
+// ------------------------------------------------------------------------------------------- MHI M0 <-> M1 <-> M2 runtime PM
+// Mirrors Linux drivers/bus/mhi/host/pm.c:262-368,1050-1138 and init.c:907 (db_access = M0 | M2 on WCN7850/WCN7860):
+// BAR0 < 0xfe0 (MHI core, CHDB/ERDB, shadow doorbells) stays accessible in M2; BAR0 >= 0xfe0 wakes synchronously to M0 first.
+enum MhiPmState : uint32_t { kMhiPmDisabled = 0, kMhiPmM0 = 1, kMhiPmM2 = 2, kMhiPmError = 3 };
+
+inline const char *mhiPmStateName(uint32_t s)
+{
+  switch (s) {
+  case kMhiPmM0: return "M0";
+  case kMhiPmM2: return "M2";
+  case kMhiPmError: return "err";
+  default: return "off";
+  }
+}
+
+struct MhiPm {
+  bool enabled = false, wakeSet = false;
+  uint32_t state = kMhiPmDisabled, wakeRefs = 0, reglen = 0, chdbOff = 0;
+  uint32_t m0Events = 0, m1Events = 0, m2Entries = 0, wakeAsserts = 0, wakeReleases = 0, wakeSyncWaits = 0, wakeTimeouts = 0;
+};
+
+inline bool mhiPmInit(MhiPm &pm, const MhiIo &io, uint32_t reglen, bool wakeInitiallySet)
+{
+  renew(pm);
+  if (!io.read) return false;
+  const uint32_t chdb = io.read(io.ctx, kMhiChdbOff);
+  const uint64_t end = uint64_t(chdb) + 8u * (kMhiDevWakeChannel + 1u);
+  if (chdb < 0x100u || (chdb & 3u) || end > reglen || end > kAccessAlwaysOff) return false;
+  pm.chdbOff = chdb;
+  pm.reglen = reglen;
+  pm.state = kMhiPmM0;
+  pm.wakeSet = wakeInitiallySet;
+  pm.wakeRefs = wakeInitiallySet ? 1u : 0u;
+  return true;
+}
+
+inline void mhiPmWriteWake(MhiPm &pm, const MhiIo &io, bool on)
+{
+  const uint32_t at = pm.chdbOff + 8u * kMhiDevWakeChannel;
+  io.write(io.ctx, at + 4u, 0u);
+  io.write(io.ctx, at, on ? 1u : 0u);
+  pm.wakeSet = on;
+  if (on) ++pm.wakeAsserts;
+  else ++pm.wakeReleases;
+}
+
+inline void mhiPmWakeGet(MhiPm &pm, const MhiIo &io, bool force)
+{
+  ++pm.wakeRefs;
+  if (!pm.chdbOff || pm.state == kMhiPmDisabled || pm.state == kMhiPmError) return;
+  if (force) {
+    if ((pm.state == kMhiPmM0 || pm.state == kMhiPmM2) && !pm.wakeSet) mhiPmWriteWake(pm, io, true);
+  } else {
+    if (pm.wakeRefs == 1u && pm.state == kMhiPmM2 && !pm.wakeSet) mhiPmWriteWake(pm, io, true);
+  }
+}
+
+inline void mhiPmWakePut(MhiPm &pm, const MhiIo &io, bool override = false)
+{
+  if (!pm.wakeRefs) return;
+  --pm.wakeRefs;
+  if (!pm.wakeRefs && pm.enabled && !override && pm.wakeSet && pm.chdbOff &&
+      (pm.state == kMhiPmM0 || pm.state == kMhiPmM2)) {
+    mhiPmWriteWake(pm, io, false);
+  }
+}
+
+inline bool mhiPmEnable(MhiPm &pm, const MhiIo &io)
+{
+  if (!pm.chdbOff || pm.state != kMhiPmM0) return false;
+  pm.enabled = true;
+  if (pm.wakeRefs > 0) mhiPmWakePut(pm, io, false);
+  else if (pm.wakeSet) mhiPmWriteWake(pm, io, false);
+  return true;
+}
+
+inline void mhiPmReleaseFinal(MhiPm &pm, const MhiIo &io)
+{
+  pm.wakeRefs = 0;
+  if (pm.wakeSet && pm.chdbOff && pm.state != kMhiPmError) mhiPmWriteWake(pm, io, false);
+}
+
+inline void mhiPmOnError(MhiPm &pm)
+{
+  pm.enabled = false;
+  pm.state = kMhiPmError;
+}
+
+inline void mhiPmOnM1(MhiPm &pm, const MhiIo &io, bool hasPendingWork)
+{
+  ++pm.m1Events;
+  if (pm.state == kMhiPmDisabled || pm.state == kMhiPmError) return;
+  mhiSetState(io, kStateM2);
+  pm.state = kMhiPmM2;
+  ++pm.m2Entries;
+  if (!pm.enabled || pm.wakeRefs > 0) {
+    if (pm.chdbOff) {
+      if (pm.wakeSet) mhiPmWriteWake(pm, io, false);
+      mhiPmWriteWake(pm, io, true);
+    }
+  } else if (hasPendingWork) {
+    mhiPmWakeGet(pm, io, true);
+    mhiPmWakePut(pm, io, true);
+  }
+}
+
+template <class RingAll>
+inline void mhiPmOnM0(MhiPm &pm, const MhiIo &io, RingAll ringAll)
+{
+  ++pm.m0Events;
+  if (pm.state == kMhiPmDisabled || pm.state == kMhiPmError) return;
+  pm.state = kMhiPmM0;
+  mhiPmWakeGet(pm, io, true);
+  ringAll();
+  mhiPmWakePut(pm, io, false);
+}
+
+template <class DrainEr0, class Udelay, class Msleep, class NowMs, class LinkDown>
+inline bool mhiPmWakeSync(MhiPm &pm, const MhiIo &io, DrainEr0 drainEr0, Udelay udelay, Msleep msleep, NowMs nowMs,
+                          LinkDown linkDown, uint32_t timeoutMs = kMhiWakeSyncTimeoutMs)
+{
+  if (linkDown() || !pm.chdbOff || pm.state == kMhiPmDisabled || pm.state == kMhiPmError) return false;
+  mhiPmWakeGet(pm, io, true);
+  const uint64_t start = nowMs();
+  bool waited = false;
+  for (;;) {
+    drainEr0();
+    if (linkDown() || pm.state == kMhiPmError) {
+      mhiPmWakePut(pm, io, false);
+      return false;
+    }
+    const uint32_t st = io.read(io.ctx, kMhiStatus);
+    const uint32_t hwState = (st >> kMhiStateShift) & 0xffu;
+    if (st == 0xffffffffu || (st & kMhiStatusSysErr) || hwState == kStateSysErr) {
+      mhiPmOnError(pm);
+      mhiPmWakePut(pm, io, false);
+      return false;
+    }
+    if (pm.state == kMhiPmM0 && hwState == kStateM0) return true;
+    if (!waited) {
+      waited = true;
+      ++pm.wakeSyncWaits;
+    }
+    const uint64_t elapsed = nowMs() - start;
+    if (elapsed >= timeoutMs) {
+      ++pm.wakeTimeouts;
+      mhiPmWakePut(pm, io, false);
+      return false;
+    }
+    // Bounded M2->M0 poll (analogous to Linux drivers/bus/mhi/host/pm.c wait_event_timeout): brief sub-ms spin, then 1 ms sleep.
+    if (elapsed < 2) udelay(100);   // drivers/bus/mhi/host/pm.c (short M2->M0 wakeup poll)
+    else msleep(1);                 // drivers/bus/mhi/host/pm.c (bounded wait fallback)
+  }
+}
+
+// Re-establishes and confirms M0 with wake held before disabling runtime PM or issuing teardown/reset MMIO.
+// Unlike checking !pm.enabled alone, this never treats a previously disabled or released wake as proof of M0.
+template <class DrainEr0, class Udelay, class Msleep, class NowMs, class LinkDown>
+inline bool mhiPmEnsureAwake(MhiPm &pm, const MhiIo &io, DrainEr0 drainEr0, Udelay udelay, Msleep msleep, NowMs nowMs,
+                             LinkDown linkDown, uint32_t timeoutMs = kMhiWakeSyncTimeoutMs)
+{
+  if (linkDown() || pm.state == kMhiPmError || !pm.chdbOff) {
+    mhiPmOnError(pm);
+    return false;
+  }
+  if (!mhiPmWakeSync(pm, io, drainEr0, udelay, msleep, nowMs, linkDown, timeoutMs)) return false;
+  pm.enabled = false;
+  return true;
+}
+
+template <class DrainEr0, class Udelay, class Msleep, class NowMs, class LinkDown>
+inline bool mhiPmDisable(MhiPm &pm, const MhiIo &io, DrainEr0 drainEr0, Udelay udelay, Msleep msleep, NowMs nowMs,
+                         LinkDown linkDown, uint32_t timeoutMs = kMhiWakeSyncTimeoutMs)
+{
+  if (!pm.enabled) return true;
+  return mhiPmEnsureAwake(pm, io, drainEr0, udelay, msleep, nowMs, linkDown, timeoutMs);
+}
+
 }  // namespace sm8750wifi

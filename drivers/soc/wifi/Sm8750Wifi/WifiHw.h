@@ -302,6 +302,11 @@ constexpr uint32_t kRddmBytes = 0x420000, kRddmSegBytes = 512 * 1024;
 // 0 when it lets it idle (M1, then the host's M2). The MHI host asserts it at every M0 transition and around each command or
 // transfer; this polled host asserts it at mission mode and keeps it while its levels run (the device then never idles under it).
 constexpr uint32_t kMhiDevWakeChannel = 127;
+// BAR0 offsets below 0xfe0 (4 KiB - 32) remain accessible in MHI M2 without waking the chip
+// (linux-sm8750@e87020348141 drivers/net/wireless/ath/ath12k/pci.c:37,1182-1255).
+constexpr uint32_t kAccessAlwaysOff = 0xfe0u;
+constexpr uint32_t kMhiWakeSyncTimeoutMs = 200u;
+constexpr uint32_t kDpShadowRings = 7u;
 
 // ---- the PCIe NoC's bus clock manager (level 3, before the clocks) ----
 // The endpoint's DMA leaves the controller through the PCIe aggregate NoC: Ubuntu's sm8750 interconnect driver has MASTER_PCIE_0

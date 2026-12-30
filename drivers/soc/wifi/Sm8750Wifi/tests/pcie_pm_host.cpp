@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for Sm8750Wifi's read-only PCIe PM probe and controller-local transition-counter sampler (WifiBringup.h).
 #include "WifiBringup.h"
+#include "WifiMhi.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -735,6 +736,295 @@ static void testEnableL1GatingOrderAndReadback()
   }
 }
 
+struct MhiModel {
+  uint32_t chdb = 0x400u;
+  uint32_t status = uint32_t(kStateM0) << kMhiStateShift;
+  uint32_t ctrl = uint32_t(kStateM0) << kMhiStateShift;
+  uint64_t now = 0;
+  bool linkDown = false;
+  std::vector<std::pair<uint32_t, uint32_t>> writes;
+  std::vector<uint32_t> wakeWrites;
+  std::vector<uint32_t> stateWrites;
+  MhiIo io()
+  {
+    MhiIo h;
+    h.ctx = this;
+    h.read = [](void *p, uint32_t off) -> uint32_t {
+      MhiModel &m = *static_cast<MhiModel *>(p);
+      if (off == kMhiChdbOff) return m.chdb;
+      if (off == kMhiStatus) return m.status;
+      if (off == kMhiCtrl) return m.ctrl;
+      return 0u;
+    };
+    h.write = [](void *p, uint32_t off, uint32_t val) {
+      MhiModel &m = *static_cast<MhiModel *>(p);
+      m.writes.push_back({off, val});
+      if (off == kMhiCtrl) {
+        m.ctrl = val;
+        m.stateWrites.push_back((val >> kMhiStateShift) & 0xffu);
+      } else if (off == m.chdb + 8u * kMhiDevWakeChannel) {
+        m.wakeWrites.push_back(val);
+      }
+    };
+    return h;
+  }
+};
+
+static void testMhiPmInitBounds()
+{
+  MhiModel m;
+  MhiPm pm;
+  // Valid CHDBOFF = 0x400 -> wake DB at 0x7f8..0x7ff (< 0xfe0).
+  CHECK(mhiPmInit(pm, m.io(), 0x1000u, true));
+  CHECK(pm.chdbOff == 0x400u && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs == 1u && !pm.enabled);
+  // Reject < 0x100, unaligned, > reglen, and >= kAccessAlwaysOff (0xfe0).
+  m.chdb = 0xfcu;
+  CHECK(!mhiPmInit(pm, m.io(), 0x2000u, true));
+  m.chdb = 0x402u;
+  CHECK(!mhiPmInit(pm, m.io(), 0x2000u, true));
+  m.chdb = 0x400u;
+  CHECK(!mhiPmInit(pm, m.io(), 0x7fcu, true));
+  m.chdb = 0xbf0u;   // 0xbf0 + 0x400 = 0xff0 > 0xfe0
+  CHECK(!mhiPmInit(pm, m.io(), 0x2000u, true));
+  m.chdb = 0xbe8u;   // 0xbe8 + 0x400 = 0xfe8 > 0xfe0
+  CHECK(!mhiPmInit(pm, m.io(), 0x2000u, true));
+  m.chdb = 0xbe0u;   // 0xbe0 + 0x400 = 0xfe0 == kAccessAlwaysOff (exact boundary accepted)
+  CHECK(mhiPmInit(pm, m.io(), 0x2000u, false));
+  CHECK(!pm.wakeSet && pm.wakeRefs == 0u);
+}
+
+static void testMhiPmIdleM1ToM2StayAsleep()
+{
+  MhiModel m;
+  MhiPm pm;
+  CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+  CHECK(mhiPmEnable(pm, m.io()));
+  CHECK(pm.enabled && !pm.wakeSet && pm.wakeRefs == 0u);
+  CHECK(m.wakeWrites.size() == 1 && m.wakeWrites[0] == 0u);
+
+  mhiPmOnM1(pm, m.io(), false);
+  CHECK(pm.state == kMhiPmM2 && pm.m1Events == 1u && pm.m2Entries == 1u && !pm.wakeSet);
+  CHECK(pm.wakeAsserts == 0u && pm.wakeReleases == 1u);
+  CHECK(m.stateWrites.size() == 1 && m.stateWrites[0] == kStateM2);
+  CHECK(m.wakeWrites.size() == 1);   // stayed asleep with zero wake asserts
+}
+
+static void testMhiPmPendingWorkAndRefcountExitM2()
+{
+  // (a) hasPendingWork=true with wakeRefs=0 asserts wake with override=true; M0 drops wake back to 0.
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    m.wakeWrites.clear();
+    mhiPmOnM1(pm, m.io(), true);
+    CHECK(pm.state == kMhiPmM2 && pm.wakeSet && pm.wakeRefs == 0u);
+    CHECK(m.wakeWrites.size() == 1 && m.wakeWrites[0] == 1u);
+    unsigned ringed = 0;
+    mhiPmOnM0(pm, m.io(), [&] { ++ringed; });
+    CHECK(ringed == 1u && pm.state == kMhiPmM0 && !pm.wakeSet && pm.wakeRefs == 0u);
+    CHECK(m.wakeWrites.size() == 2 && m.wakeWrites[1] == 0u);
+  }
+  // (b) wakeRefs > 0 toggles wake 0->1 if already set, and M0 keeps wake=1 held.
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    mhiPmWakeGet(pm, m.io(), true);
+    m.wakeWrites.clear();
+    mhiPmOnM1(pm, m.io(), false);
+    CHECK(pm.state == kMhiPmM2 && pm.wakeSet && pm.wakeRefs == 1u);
+    CHECK(m.wakeWrites.size() == 2 && m.wakeWrites[0] == 0u && m.wakeWrites[1] == 1u);
+    unsigned ringed = 0;
+    mhiPmOnM0(pm, m.io(), [&] { ++ringed; });
+    CHECK(ringed == 1u && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs == 1u);
+    CHECK(m.wakeWrites.size() == 2);   // wake stayed asserted
+    mhiPmWakePut(pm, m.io(), false);
+    CHECK(!pm.wakeSet && pm.wakeRefs == 0u && m.wakeWrites.size() == 3 && m.wakeWrites[2] == 0u);
+  }
+}
+
+static void testMhiPmWakeSyncFromM2()
+{
+  MhiModel m;
+  MhiPm pm;
+  CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+  CHECK(mhiPmEnable(pm, m.io()));
+  mhiPmOnM1(pm, m.io(), false);
+  m.status = uint32_t(kStateM2) << kMhiStateShift;
+  m.wakeWrites.clear();
+
+  unsigned drains = 0;
+  const bool ok = mhiPmWakeSync(
+      pm, m.io(),
+      [&] {
+        ++drains;
+        if (drains == 2) {
+          m.status = uint32_t(kStateM0) << kMhiStateShift;
+          mhiPmOnM0(pm, m.io(), [] {});
+        }
+      },
+      [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+      [&] { return m.linkDown; });
+  CHECK(ok && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs == 1u);
+  CHECK(pm.wakeSyncWaits == 1u && pm.wakeTimeouts == 0u && drains == 2u);
+  CHECK(m.wakeWrites.size() == 1 && m.wakeWrites[0] == 1u);
+  mhiPmWakePut(pm, m.io(), false);
+  CHECK(!pm.wakeSet && pm.wakeRefs == 0u && m.wakeWrites.size() == 2 && m.wakeWrites[1] == 0u);
+}
+
+static void testMhiPmWakeSyncPendingM1Race()
+{
+  MhiModel m;
+  MhiPm pm;
+  CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+  CHECK(mhiPmEnable(pm, m.io()));
+  // Software thinks M0, hardware already moved to M1 and ER0 holds unprocessed M1.
+  m.status = uint32_t(kStateM1) << kMhiStateShift;
+  m.wakeWrites.clear();
+  unsigned drains = 0;
+  const bool ok = mhiPmWakeSync(
+      pm, m.io(),
+      [&] {
+        ++drains;
+        if (drains == 1) mhiPmOnM1(pm, m.io(), false);
+        else if (drains == 3) {
+          m.status = uint32_t(kStateM0) << kMhiStateShift;
+          mhiPmOnM0(pm, m.io(), [] {});
+        }
+      },
+      [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+      [&] { return m.linkDown; });
+  CHECK(ok && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs == 1u);
+  CHECK(pm.m1Events == 1u && pm.m2Entries == 1u && pm.m0Events == 1u && pm.wakeTimeouts == 0u);
+}
+
+static void testMhiPmWakeSyncAbortPaths()
+{
+  // (a) link-down before start
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    m.linkDown = true;
+    CHECK(!mhiPmWakeSync(pm, m.io(), [] {}, [](unsigned) {}, [](unsigned) {}, [&] { return m.now; },
+                         [&] { return m.linkDown; }));
+    CHECK(pm.wakeRefs == 0u);
+  }
+  // (b) MHISTATUS = 0xffffffff
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    m.status = 0xffffffffu;
+    CHECK(!mhiPmWakeSync(pm, m.io(), [] {}, [](unsigned) {}, [](unsigned) {}, [&] { return m.now; },
+                         [&] { return m.linkDown; }));
+    CHECK(pm.state == kMhiPmError && !pm.enabled && pm.wakeRefs == 0u);
+  }
+  // (c) SYS_ERR
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    m.status = kMhiStatusSysErr | (uint32_t(kStateSysErr) << kMhiStateShift);
+    CHECK(!mhiPmWakeSync(pm, m.io(), [] {}, [](unsigned) {}, [](unsigned) {}, [&] { return m.now; },
+                         [&] { return m.linkDown; }));
+    CHECK(pm.state == kMhiPmError && !pm.enabled && pm.wakeRefs == 0u);
+  }
+  // (d) timeout
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    mhiPmOnM1(pm, m.io(), false);
+    m.status = uint32_t(kStateM2) << kMhiStateShift;
+    CHECK(!mhiPmWakeSync(
+        pm, m.io(), [] {}, [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+        [&] { return m.linkDown; }, 5u));
+    CHECK(pm.wakeTimeouts == 1u && pm.wakeRefs == 0u && !pm.wakeSet);
+  }
+}
+
+static void testMhiPmDisable()
+{
+  // (a) Successful disable wakes from M2 to M0, holds wake=1, and sets enabled=false.
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    mhiPmOnM1(pm, m.io(), false);
+    m.status = uint32_t(kStateM2) << kMhiStateShift;
+    const bool ok = mhiPmDisable(
+        pm, m.io(),
+        [&] {
+          m.status = uint32_t(kStateM0) << kMhiStateShift;
+          mhiPmOnM0(pm, m.io(), [] {});
+        },
+        [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+        [&] { return m.linkDown; });
+    CHECK(ok && !pm.enabled && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs >= 1u);
+  }
+  // (b) Failed wake keeps pm.enabled=true (never fails open) and releases refcount (F1).
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    mhiPmOnM1(pm, m.io(), false);
+    m.status = uint32_t(kStateM2) << kMhiStateShift;
+    const bool ok = mhiPmDisable(
+        pm, m.io(), [] {}, [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+        [&] { return m.linkDown; }, 5u);
+    CHECK(!ok && pm.enabled && pm.state == kMhiPmM2 && pm.wakeRefs == 0u && pm.wakeTimeouts == 1u);
+  }
+  // (c) Balanced final release followed by mhiPmEnsureAwake re-establishes M0 (F2).
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    CHECK(mhiPmEnable(pm, m.io()));
+    CHECK(mhiPmDisable(
+        pm, m.io(), [] {}, [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+        [&] { return m.linkDown; }));
+    CHECK(!pm.enabled && pm.wakeSet && pm.wakeRefs == 1u);
+    mhiPmReleaseFinal(pm, m.io());
+    CHECK(!pm.enabled && !pm.wakeSet && pm.wakeRefs == 0u);
+    // Simulate device drifting to M2 while idle after final release; mhiPmEnsureAwake must wake it!
+    m.status = uint32_t(kStateM2) << kMhiStateShift;
+    unsigned drains = 0;
+    const bool awake = mhiPmEnsureAwake(
+        pm, m.io(),
+        [&] {
+          if (++drains == 2) {
+            m.status = uint32_t(kStateM0) << kMhiStateShift;
+            mhiPmOnM0(pm, m.io(), [] {});
+          }
+        },
+        [&](unsigned) { ++m.now; }, [&](unsigned ms) { m.now += ms; }, [&] { return m.now; },
+        [&] { return m.linkDown; });
+    CHECK(awake && !pm.enabled && pm.state == kMhiPmM0 && pm.wakeSet && pm.wakeRefs == 1u);
+  }
+  // (d) mhiPmEnsureAwake on kMhiPmError returns false without touching device (F3).
+  {
+    MhiModel m;
+    MhiPm pm;
+    CHECK(mhiPmInit(pm, m.io(), 0x2000u, true));
+    mhiPmOnError(pm);
+    m.wakeWrites.clear();
+    const bool awake = mhiPmEnsureAwake(
+        pm, m.io(), [] {}, [&](unsigned) {}, [&](unsigned) {}, [&] { return m.now; },
+        [&] { return m.linkDown; });
+    CHECK(!awake && pm.state == kMhiPmError && m.wakeWrites.empty());
+  }
+}
+
 }  // namespace
 
 int main()
@@ -752,6 +1042,13 @@ int main()
   testL1LatencyCheck();
   testConfigureBootCommonClockAndLtr();
   testEnableL1GatingOrderAndReadback();
+  testMhiPmInitBounds();
+  testMhiPmIdleM1ToM2StayAsleep();
+  testMhiPmPendingWorkAndRefcountExitM2();
+  testMhiPmWakeSyncFromM2();
+  testMhiPmWakeSyncPendingM1Race();
+  testMhiPmWakeSyncAbortPaths();
+  testMhiPmDisable();
   if (failures) {
     std::printf("pcie_pm_host: %d failures\n", failures);
     return 1;
