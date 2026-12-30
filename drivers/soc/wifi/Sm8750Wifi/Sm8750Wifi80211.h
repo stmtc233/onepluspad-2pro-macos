@@ -68,7 +68,8 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   using State = sm8750wifi::a80211::State;
   using Seen = sm8750wifi::a80211::Seen;
   static constexpr unsigned kReportMs = 60000;
-  static constexpr unsigned kAssociationTickMs = 250;
+  using AssociationPoll = sm8750wifi::a80211::AssociationPoll;
+  AssociationPoll fPoll;   // guarded by fLock
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -93,7 +94,6 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   uint64_t fReported = ~0ull;
   uint32_t fEventCodesLogged = 0;
   uint32_t fPolledGeneration = 0, fPolledResult = 0;
-  volatile uint32_t fCallsArmed = 0, fCallsInside = 0;   // thread calls armed / inside their callback (review F4)
   uint32_t fUcMode = 0;            // kUc*: the user-client switches (docs/drivers/wifi-menu.md section 7)
   uint64_t fUcOpens = 0, fUcRefused = 0, fUcSelectors = 0;   // newUserClient calls answered / refused, selectors served
   uint32_t fUcClients = 0;         // clients alive now
@@ -144,26 +144,34 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void applyMedium();
   void applyGrant(bool on);
 
-  // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
-  void arm(thread_call_t call, unsigned ms)
+  // Stop closes submission under fLock before waiting outside it.
+  void armLocked(thread_call_t call, unsigned ms)
   {
     if (fStopping) return;
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    __atomic_fetch_add(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+    if (call == fAssociationCall) fPoll.deadline = deadline;
     thread_call_enter_delayed(call, deadline);
   }
-  // A callback's own frame: it holds the count while it runs, so stop() cannot free under it.
-  struct Tick {
-    Sm8750Wifi80211 *self;
-    bool run;
-    explicit Tick(Sm8750Wifi80211 *s) : self(s), run(!s->fStopping)
-    {
-      __atomic_fetch_add(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL);
-      __atomic_fetch_sub(&self->fCallsArmed, 1u, __ATOMIC_ACQ_REL);
-    }
-    ~Tick() { __atomic_fetch_sub(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL); }
-  };
+
+  void arm(thread_call_t call, unsigned ms)
+  {
+    IOLockLock(fLock);
+    armLocked(call, ms);
+    IOLockUnlock(fLock);
+  }
+
+  // Only shorten a pending slow call. If it has already started, its
+  // final decision under this same lock observes the reset instead.
+  void activityLocked()
+  {
+    if (fStopping) return;
+    uint64_t earlier = 0;
+    clock_interval_to_deadline(AssociationPoll::activeMs, kMillisecondScale, &earlier);
+    if (fPoll.activity(earlier) && thread_call_cancel(fAssociationCall))
+      thread_call_enter_delayed(fAssociationCall, earlier);
+  }
+
   void quiesceCalls();
 
  protected:
@@ -483,7 +491,7 @@ bool Sm8750Wifi80211::start(IOService *provider)
     own->release();
   }
   if (!fPublished) note80211("cannot watch the interface's publication: the apple80211 requests are not answered");
-  arm(fAssociationCall, kAssociationTickMs);
+  arm(fAssociationCall, AssociationPoll::activeMs);
   return true;
 }
 
@@ -498,7 +506,7 @@ bool Sm8750Wifi80211::interfacePublished(void *self, void *, IOService *, IONoti
 // the filter, the first events and the controller's registration, once.
 void Sm8750Wifi80211::attachStep()
 {
-  if (fStopping || fRegistered) return;
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || fRegistered) return;
   ifnet_t ifp = fNetif ? fNetif->getIfnet() : nullptr;
   if (!ifp) return;
   snprintf(fIfName, sizeof fIfName, "%s%u", ifnet_name(ifp), unsigned(ifnet_unit(ifp)));
@@ -558,8 +566,7 @@ void Sm8750Wifi80211::attachStep()
 void Sm8750Wifi80211::attachTick(thread_call_param_t p, thread_call_param_t)
 {
   auto *self = static_cast<Sm8750Wifi80211 *>(p);
-  Tick tick(self);
-  if (tick.run) self->attachStep();
+  self->attachStep();
 }
 
 errno_t Sm8750Wifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg)
@@ -723,6 +730,8 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   uint32_t probes = 0;
   bool live = false;
   IOLockLock(fLock);
+  if (set && (type == kAssociate || type == kDisassociate || type == kPower || type == kCountryCode))
+    activityLocked();
   // A background publication needs no SCAN_DONE. Pick it up at the next list boundary.
   if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
   if (scanSet) {
@@ -1027,6 +1036,7 @@ void Sm8750Wifi80211::postEvent(uint32_t code, const sm8750wifi::a80211::LinkEve
 void Sm8750Wifi80211::postDriverAvailable(bool available, const char *why)
 {
   IOLockLock(fLock);
+  activityLocked();
   fDriverAvailablePosted = available ? 1 : 0;
   IOLockUnlock(fLock);
   note80211("%s: Sm8750WifiDriverAvailableV1 %s: driver %savailable", fIfName, why, available ? "" : "not ");
@@ -1082,6 +1092,7 @@ void Sm8750Wifi80211::scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t
 {
   IOLockLock(fLock);
   scanEndOwed(fScanEnds, kind, serial);
+  if (kind == sm8750wifi::a80211::kScanEndRadio) activityLocked();
   IOLockUnlock(fLock);
   if (kind == sm8750wifi::a80211::kScanEndNow) postEvent(sm8750wifi::a80211::kEvScanDone);
 }
@@ -1097,6 +1108,7 @@ void Sm8750Wifi80211::radioScanEnds()
   IOLockLock(fLock);
   const bool changed = scanListChanged(fScanEnds, published);
   uint32_t due = scanEndsFromRadio(fScanEnds, done);
+  if (changed || due) activityLocked();
   const uint64_t askedAt = fRadioAskAt;
   if (due) {
     refreshScanLocked();
@@ -1253,6 +1265,9 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   IOLockLock(fSyncLock);
   struct sm8750_wifi_assoc_snapshot raw = {};
   if (sm8750_wifi_assoc_snapshot(&raw) != 0 || raw.version != SM8750_WIFI_ASSOC_SNAPSHOT_VERSION) {
+    IOLockLock(fLock);
+    activityLocked();
+    IOLockUnlock(fLock);
     IOLockUnlock(fSyncLock);
     return;
   }
@@ -1303,6 +1318,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
             stateChanged || bssidChanged || ssidChanged ||
             old.channel != next.channel ||
             old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
+  if (changed || powerChanged || old.linkGeneration != next.linkGeneration) activityLocked();
   IOLockUnlock(fLock);
   if (!emit) { IOLockUnlock(fSyncLock); return; }
   const int32_t quality = linkQuality(next.authorized, next.rssi);
@@ -1330,12 +1346,15 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
 void Sm8750Wifi80211::associationTick(thread_call_param_t p, thread_call_param_t)
 {
   auto *self = static_cast<Sm8750Wifi80211 *>(p);
-  Tick tick(self);
-  if (!tick.run) return;
+  if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) return;
   self->syncAssociation(true);
   self->countryChanged(false);
   self->radioScanEnds();
-  self->arm(self->fAssociationCall, kAssociationTickMs);
+  IOLockLock(self->fLock);
+  const unsigned ms = self->fPoll.next(*self->fState, self->fScanEnds, self->fDriverAvailablePosted > 0,
+                                     self->fCountryPostedValid);
+  self->armLocked(self->fAssociationCall, ms);
+  IOLockUnlock(self->fLock);
 }
 
 // sheng bit 0x20's answer, their if_ioctl form word for word (WifiNet.cpp:712-719): "the framework lists wireless interfaces
@@ -1450,10 +1469,16 @@ void Sm8750Wifi80211::countryChanged(bool force)
 {
   char text[3] = {};
   uint32_t generation = 0;
-  if (sm8750_wifi_country(text, &generation)) return;
+  if (sm8750_wifi_country(text, &generation)) {
+    IOLockLock(fLock);
+    activityLocked();
+    IOLockUnlock(fLock);
+    return;
+  }
   IOLockLock(fLock);
   const bool changed = !fCountryPostedValid || generation != fCountryPosted;
   const bool post = (force || fCountryPostedValid) && generation != fCountryPosted;
+  if (changed) activityLocked();
   fCountryPosted = generation;
   fCountryPostedValid = true;
   IOLockUnlock(fLock);
@@ -1929,33 +1954,31 @@ void Sm8750Wifi80211::report(const char *why)
 void Sm8750Wifi80211::reportTick(thread_call_param_t p, thread_call_param_t)
 {
   auto *self = static_cast<Sm8750Wifi80211 *>(p);
-  Tick tick(self);
-  if (!tick.run) return;
+  if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) return;
   self->report("summary");
   self->arm(self->fReportCall, kReportMs);
 }
 
-// Every thread call out of its callback and none armed: fStopping is already set, so no callback arms another (review F4).
+// XNU ac9718fb osfmk/kern/thread_call.c:1437-1463,2298-2321. For an
+// ordinary call, cancel_wait only waits when it did not cancel a pending
+// invocation. Drop the pending one first, then drain any running callback.
 void Sm8750Wifi80211::quiesceCalls()
 {
-  if (fAttachCall) thread_call_cancel_wait(fAttachCall);
-  if (fReportCall) thread_call_cancel_wait(fReportCall);
-  if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
-  for (unsigned waited = 0; waited < 500; ++waited) {
-    if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
-    if (fAttachCall) thread_call_cancel_wait(fAttachCall);
-    if (fReportCall) thread_call_cancel_wait(fReportCall);
-    if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
-    IOSleep(10);
+  thread_call_t calls[] = {fAttachCall, fReportCall, fAssociationCall};
+  for (thread_call_t call : calls) {
+    if (!call) continue;
+    thread_call_cancel(call);
+    thread_call_cancel_wait(call);
   }
-  note80211("a thread call was still armed or running after 5 s at the stop");
 }
 
 void Sm8750Wifi80211::stop(IOService *provider)
 {
   if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
   fPublished = nullptr;
-  fStopping = true;
+  IOLockLock(fLock);
+  __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  IOLockUnlock(fLock);
   if (fSysctl) unregisterAcceptSysctl();
   fSysctl = false;
   quiesceCalls();

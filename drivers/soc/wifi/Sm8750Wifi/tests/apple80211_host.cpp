@@ -210,8 +210,61 @@ static void testLinkQuality()
   CHECK(linkQuality(true, -83) == kLqmMinimallyViable && linkQuality(true, -100) == kLqmMinimallyViable);
 }
 
+static void testAssociationPoll()
+{
+  State state = {};
+  ScanEnds scans = {};
+  AssociationPoll poll;
+  state.power = state.association.associated = state.association.authorized = true;
+  auto next = [&] { return poll.next(state, scans, true, true); };
+  for (unsigned i = 0; i < 8; ++i) CHECK(next() == 250);
+  CHECK(!scanListChanged(scans, 1));
+  auto settle = [&] {
+    for (unsigned i = 0; i < 4; ++i) CHECK(next() == 250);
+    CHECK(next() == 2000);
+    CHECK(next() == 2000);
+  };
+  settle();
+  // A slow poll already due in 10 ms must not move 250 ms into the future.
+  poll.deadline = 2000;
+  CHECK(!poll.activity(1990 + 250));
+  settle();
+  // A scan after the slow decision pulls it forward once. A second scan
+  // cannot postpone that deadline. Each accepted serial still ends once.
+  scanEndOwed(scans, kScanEndRadio, 41);
+  CHECK(poll.activity(250));
+  scanEndOwed(scans, kScanEndRadio, 42);
+  CHECK(!poll.activity(250));
+  for (unsigned i = 0; i < 8; ++i) CHECK(next() == 250);
+  CHECK(scanEndsFromRadio(scans, 41) == 1);
+  CHECK(next() == 250);
+  CHECK(scanEndsFromRadio(scans, 42) == 1);
+  CHECK(scanEndsFromRadio(scans, 42) == 0);
+  settle();
+  CHECK(poll.next(state, scans, false, true) == 250);
+  settle();
+  CHECK(poll.next(state, scans, true, false) == 250);
+  settle();
+  state.association.authorized = false;
+  CHECK(next() == 250);
+  state.association.authorized = true;
+  settle();
+  state.association.associated = false;
+  CHECK(next() == 250);
+  state.association.associated = true;
+  settle();
+  state.power = false;
+  CHECK(next() == 250);
+  state.power = true;
+  settle();
+  // Activity during the callback must also win over its previous slow state.
+  CHECK(poll.activity(250));
+  settle();
+}
+
 int main()
 {
+  testAssociationPoll();
   testCallers();
   testLinkQuality();
   // Replay validated SET19 -> production boot guard -> owner -> coherent GET

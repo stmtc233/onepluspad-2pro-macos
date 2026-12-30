@@ -1565,6 +1565,32 @@ struct ScanEnds {
   }
 };
 
+struct AssociationPoll {
+  // Experimental intervals from chenyuhao0628/legion-y700-gen4-macos commit 5f07be950333,
+  // patches/v0.15.0-elden/06-wifi-bt-usb-dp-gpu.patch:6175-6177.
+  static constexpr unsigned activeMs = 250, idleMs = 2000, quietChecks = 4;
+  unsigned quiet = 0;
+  uint64_t deadline = 0;
+
+  bool activity(uint64_t earlier)
+  {
+    const bool slow = quiet > quietChecks;
+    quiet = 0;
+    return slow && earlier < deadline;
+  }
+
+  unsigned next(const State &state, const ScanEnds &scans, bool available, bool countryKnown)
+  {
+    if (!state.power || !state.association.associated || !state.association.authorized ||
+        !available || !countryKnown || !scans.listKnown || scans.radioAsked != scans.radioDone) {
+      quiet = 0;
+    } else if (quiet <= quietChecks) {
+      ++quiet;
+    }
+    return quiet > quietChecks ? idleMs : activeMs;
+  }
+};
+
 inline ScanEndKind scanEndKind(uint32_t scanType, bool radioAsked)
 {
   return scanType == kScanTypeCached ? kScanEndHeld : radioAsked ? kScanEndRadio : kScanEndNow;
