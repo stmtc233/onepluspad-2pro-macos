@@ -472,6 +472,7 @@ int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   GpuDevice *device=GpuStarted();
   if(!device)return SYSCTL_OUT(req,"none\n",6);
   constexpr size_t kBytes=8192;
+  if(!req->oldptr)return SYSCTL_OUT(req,nullptr,kBytes);
   char *text=static_cast<char *>(IOMallocData(kBytes));
   if(!text)return ENOMEM;
   const int error=SYSCTL_OUT(req,text,device->describe(text,kBytes)+1);
