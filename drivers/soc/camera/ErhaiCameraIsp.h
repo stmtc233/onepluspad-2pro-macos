@@ -10,6 +10,9 @@
 #include "ErhaiCameraShading.h"
 #include "Sm8750CameraABI.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -910,6 +913,109 @@ static inline int32_t erhaiIspSigmaY5(const uint8_t *srcM2, const uint8_t *srcM1
   return (sum * (int32_t)recip[wSum] + 16384) >> 15;
 }
 
+#if defined(__aarch64__)
+// One vector covers eight adjacent 2x2 blocks. A 13-tap sum fits in 16 bits
+// (20 * 255); widen before applying the scalar filter's Q15 reciprocal.
+static inline uint16x8_t erhaiIspNormalize8(uint16x8_t sum, uint16x8_t inv)
+{
+  uint32x4_t lo = vmull_u16(vget_low_u16(sum), vget_low_u16(inv));
+  uint32x4_t hi = vmull_high_u16(sum, inv);
+  return vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15));
+}
+
+// For UV, both bytes of a pair share a weight and use the unfiltered
+// upper-left Y sample of their block. Y has an independent weight per byte.
+static inline uint8x16_t erhaiIspSigma16(const uint8_t *src, const uint8_t *luma, ptrdiff_t stride,
+                                        int threshold, int gate, const uint16_t *recip)
+{
+  const ptrdiff_t dx = luma ? 2 : 1;
+  const ptrdiff_t x[12] = {-dx, dx, 0, 0, -dx, dx, -dx, dx, -2 * dx, 2 * dx, 0, 0};
+  const ptrdiff_t y[12] = {0, 0, -1, 1, -1, -1, 1, 1, 0, 0, -2, 2};
+  uint8x16_t center = vld1q_u8(src);
+  uint8x16_t weights = vdupq_n_u8(4);
+  uint16x8_t lo = vmull_u8(vget_low_u8(center), vget_low_u8(weights));
+  uint16x8_t hi = vmull_high_u8(center, weights);
+  for (int i = 0; i < 12; ++i) {
+    uint8x16_t n = vld1q_u8(src + y[i] * stride + x[i]);
+    uint8x16_t accept = vcleq_u8(vabdq_u8(center, n), vdupq_n_u8(threshold));
+    if (luma) {
+      uint8x16_t yn = vld1q_u8(luma + y[i] * 2 * stride + x[i]);
+      uint8x16_t pass = vcleq_u8(vabdq_u8(vld1q_u8(luma), yn), vdupq_n_u8(gate));
+      accept = vandq_u8(vandq_u8(accept, vrev16q_u8(accept)), vtrn1q_u8(pass, pass));
+    }
+    uint8x16_t wt = vandq_u8(accept, vdupq_n_u8(i < 4 ? 2 : 1));
+    weights = vaddq_u8(weights, wt);
+    lo = vmlal_u8(lo, vget_low_u8(n), vget_low_u8(wt));
+    hi = vmlal_high_u8(hi, n, wt);
+  }
+  // Deinterleave the two bytes of each reciprocal. Weight 4 means only
+  // the center survived. For weights 5..20 the table fits in two registers.
+  uint8x16x2_t table = vld2q_u8((const uint8_t *)(recip + 5));
+  uint8x16_t index = vsubq_u8(weights, vdupq_n_u8(5));
+  uint8x16_t low = vqtbl1q_u8(table.val[0], index);
+  uint8x16_t high = vqtbl1q_u8(table.val[1], index);
+  lo = erhaiIspNormalize8(lo, vreinterpretq_u16_u8(vzip1q_u8(low, high)));
+  hi = erhaiIspNormalize8(hi, vreinterpretq_u16_u8(vzip2q_u8(low, high)));
+  return vbslq_u8(vceqq_u8(weights, vdupq_n_u8(4)), center, vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)));
+}
+
+static inline uint8x16_t erhaiIspBlockAlpha(const ErhaiIspDenoiseJob *job, uint16x8_t diff,
+                                           uint16x8_t valid, int maximum, int slope)
+{
+  uint16x8_t ramp = vqsubq_u16(vdupq_n_u16(job->blkThresh), diff);
+  uint16x8_t alpha = vbslq_u16(vcleq_u16(diff, vdupq_n_u16(job->blkKnee)), vdupq_n_u16(maximum),
+                              vshrq_n_u16(vmulq_n_u16(ramp, slope), 8));
+  uint8x8_t a = vmovn_u16(vandq_u16(valid, alpha));
+  return vcombine_u8(vzip1_u8(a, a), vzip2_u8(a, a));
+}
+
+static inline uint8x16_t erhaiIspBlend16(uint8x16_t current, uint8x16_t previous, uint8x16_t alpha)
+{
+  // current * 256 + alpha * (previous - current) stays in [0, 255 * 256].
+  uint16x8_t lo = vshll_n_u8(vget_low_u8(current), 8);
+  uint16x8_t hi = vshll_high_n_u8(current, 8);
+  lo = vmlsl_u8(lo, vget_low_u8(current), vget_low_u8(alpha));
+  hi = vmlsl_high_u8(hi, current, alpha);
+  lo = vmlal_u8(lo, vget_low_u8(previous), vget_low_u8(alpha));
+  hi = vmlal_high_u8(hi, previous, alpha);
+  return vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+}
+
+static inline void erhaiIspDenoise8(const ErhaiIspDenoiseJob *job, const uint8_t *y, const uint8_t *uv,
+                                    uint8_t *prev, uint8_t *prevUv, uint8_t *dst, uint8_t *dstUv,
+                                    const uint16_t *recip)
+{
+  const uint32_t w = job->dstW;
+  uint8x16_t a = erhaiIspSigma16(y, NULL, w, job->ySpatialThresh, 0, recip);
+  uint8x16_t b = erhaiIspSigma16(y + w, NULL, w, job->ySpatialThresh, 0, recip);
+  uint8x16_t c = erhaiIspSigma16(uv, y, w, job->uvSpatialThresh, job->uvLumaGate, recip);
+  if (job->prevValid) {
+    uint8x16_t pa = vld1q_u8(prev), pb = vld1q_u8(prev + w), pc = vld1q_u8(prevUv);
+    uint8x16_t da = vabdq_u8(a, pa), db = vabdq_u8(b, pb), dc = vabdq_u8(c, pc);
+    uint16x8_t sad = vpadalq_u8(vpaddlq_u8(da), db);
+    uint16x8_t diff = vabdq_u16(vpadalq_u8(vpaddlq_u8(a), b), vpadalq_u8(vpaddlq_u8(pa), pb));
+    uint16x8_t valid = vandq_u16(vcltq_u16(diff, vdupq_n_u16(job->blkThresh)),
+                                vcltq_u16(sad, vdupq_n_u16(job->sadThresh)));
+    uint8x16_t ay = erhaiIspBlockAlpha(job, diff, valid, job->yMaxAlpha, job->yBlkSlope);
+    uint8x16_t ac = erhaiIspBlockAlpha(job, diff, valid, job->uvMaxAlpha, job->uvBlkSlope);
+    uint8x16_t limit = vdupq_n_u8(job->pixThresh);
+    a = erhaiIspBlend16(a, pa, vandq_u8(ay, vcltq_u8(da, limit)));
+    b = erhaiIspBlend16(b, pb, vandq_u8(ay, vcltq_u8(db, limit)));
+    dc = vmaxq_u8(dc, vrev16q_u8(dc));
+    c = erhaiIspBlend16(c, pc, vandq_u8(ac, vcltq_u8(dc, vdupq_n_u8(job->uvTempThresh))));
+  }
+  a = vmaxq_u8(vdupq_n_u8(16), vminq_u8(a, vdupq_n_u8(235)));
+  b = vmaxq_u8(vdupq_n_u8(16), vminq_u8(b, vdupq_n_u8(235)));
+  c = vmaxq_u8(vdupq_n_u8(16), vminq_u8(c, vdupq_n_u8(240)));
+  vst1q_u8(prev, a);
+  vst1q_u8(prev + w, b);
+  vst1q_u8(prevUv, c);
+  vst1q_u8(dst, a);
+  vst1q_u8(dst + job->strideY, b);
+  vst1q_u8(dstUv, c);
+}
+#endif
+
 static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t by0, uint32_t by1)
 {
   // Q15 reciprocals for 13-tap 5x5 diamond weight sums in [1..20].
@@ -969,6 +1075,15 @@ static inline void erhaiIspDenoiseBlocks(const ErhaiIspDenoiseJob *job, uint32_t
       const uint32_t ox0 = bx * 2u;
       const uint32_t ox1 = ox0 + 1u;
 
+#if defined(__aarch64__)
+      // Leave two UV pairs at each edge for the radius-two diamond.
+      if (innerUvY && bx >= 2u && uvW - bx >= 10u) {
+        erhaiIspDenoise8(job, s0 + ox0, uv0 + ox0, pY0 + ox0, prevUv + ox0,
+                         dY0 + ox0, dstUv + ox0, kRecipQ15);
+        bx += 7u;
+        continue;
+      }
+#endif
       // 1) Branchless 13-tap 5x5 diamond 2D spatial Sigma denoise for the 2x2 luma block (zero ghosting).
       const int32_t y00 = (innerY0 && ox0 >= 2u && ox0 + 2u < w)
                               ? erhaiIspSigmaY5(s0M2, s0M1, s0, s1, s1P1, ox0, ySpT, kRecipQ15)
