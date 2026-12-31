@@ -116,10 +116,10 @@ static void testSlumberSequence()
     CHECK(!gPower.accessBegin(false));
     runFor(3000);
     CHECK(gHw.log.size()==logged && gStatus.slumber.back()[0]>=2);
-    /* Wake on submission: CX on, SMMU and timer restored (collapse), GMU at the submit boost, fence kept, lines on. */
+    /* Wake on submission: CX on, SMMU and timer restored (collapse), GMU at the wake target, fence kept, lines on. */
     gOps.calls.clear();
     gPower.setTarget(1,2);
-    gPower.setWakeTargets(6,4,7,6);
+    gPower.setWakeTarget(6,4);
     gOps.lastSubmitted=gOps.retired=41;
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive && gPower.holders()==1);
     const std::vector<std::string> wake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume","irq:3f:on"};
@@ -170,29 +170,35 @@ static void testAhbTimeout()
     CHECK(X(A8XX_CX_MISC_CX_AHB_AON_CNTL)==0x40 && X(A8XX_CX_MISC_CX_AHB_HOST_CNTL)==0x50);
 }
 
-static void testTouchPrewake()
+static void testWakeTarget()
 {
+    /* setWakeTarget publishes a packed (level, bus) pair and drives both A830WakeSubmit and A830WakeScreen when above target. */
     boot(full());
-    gPower.setWakeTargets(6,4,7,6);
+    gPower.setTarget(1,2);
+    gPower.setWakeTarget(7,6);
     runFor(300);
     CHECK(gPower.phase()==A830PowerSlumber);
-    gPower.noteTouch();
-    gPower.tick(gEnv.now);
-    CHECK(gPower.phase()==A830PowerActive && gPower.stats().touchWakes==1 && gOps.lastArgs.level==7 && gOps.lastArgs.bus==6);
-    /* A touch while active only restarts the idle clock. */
-    gEnv.now+=200000000ull;
-    gPower.noteTouch();
-    runFor(200);
-    CHECK(gPower.phase()==A830PowerActive);
-    runFor(100);
-    CHECK(gPower.phase()==A830PowerSlumber);
-    /* touchPrewake off: a touch does not wake. */
-    A830PowerConfig c=full();c.touchPrewake=false;
-    boot(c);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+    CHECK(gOps.lastArgs.level==7 && gOps.lastArgs.bus==6);
+    gPower.release();
+
+    /* Lowering wakeTarget updates both level and bus together; A830WakeScreen reads the same pair. */
+    gPower.setWakeTarget(3,2);
     runFor(300);
-    gPower.noteTouch();
-    gPower.tick(gEnv.now);
     CHECK(gPower.phase()==A830PowerSlumber);
+    CHECK(gPower.wake(A830WakeScreen)==kIOReturnSuccess && gPower.phase()==A830PowerActive);
+    CHECK(gOps.lastArgs.level==3 && gOps.lastArgs.bus==2 && gPower.stats().screenWakes==1);
+
+    /* When targetLevel >= wakeLevel (or wakeTarget is 0,0), target wins. */
+    gPower.setTarget(5,4);
+    gPower.setWakeTarget(3,2);
+    runFor(300);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gOps.lastArgs.level==5 && gOps.lastArgs.bus==4);
+    gPower.release();
+    gPower.setWakeTarget(0,0);
+    runFor(300);
+    CHECK(gPower.acquire()==kIOReturnSuccess && gOps.lastArgs.level==5 && gOps.lastArgs.bus==4);
+    gPower.release();
 }
 
 static void testAborts()
@@ -308,11 +314,10 @@ static void testIfpc()
 }
 
 /* The screen rule (A830PowerConfig::screenSlumber, pagani-screenoff bits 1 and 3): under P0 the GPU sleeps only once the display
- * has been off and the GPU quiet for screenIdleMs, counted from the later of the two; touches on the dark display are no activity
- * and do not wake it; a submission wakes it as always and it sleeps again after the next quiet second; the display coming back
- * wakes it at once at the touch level; a failed entry or wake goes to the recovery, after which the rule applies again; the
- * full variant collapses CX; with P1 configured, P1 decides and the display coming back still pre-wakes what slept while dark;
- * without the rule the screen state changes nothing. */
+ * has been off and the GPU quiet for screenIdleMs, counted from the later of the two; a submission wakes it as always and it sleeps
+ * again after the next quiet second; the display coming back wakes it at once at the wake target level; a failed entry or wake goes
+ * to the recovery, after which the rule applies again; the full variant collapses CX; with P1 configured, P1 decides and the display
+ * coming back still wakes what slept while dark; without the rule the screen state changes nothing. */
 static A830PowerConfig screenRule(uint8_t mode=A830SlumberCxKeep) {A830PowerConfig c;c.screenSlumber=mode;return c;}
 
 static void testScreenRule()
@@ -332,7 +337,7 @@ static void testScreenRule()
     }
     /* P0 with the rule: the display on, it never sleeps. */
     boot(screenRule());
-    gPower.setWakeTargets(6,4,7,6);
+    gPower.setWakeTarget(6,4);
     gOps.lastSubmitted=gOps.retired=41;
     runFor(5000);
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty() && !gPower.screenOff());
@@ -345,12 +350,8 @@ static void testScreenRule()
     CHECK(gPower.phase()==A830PowerSlumber && gPower.screenSlept() && gPower.stats().screenEntries==1 && gPower.cxOn());
     const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep","irq:27:off"};
     CHECK(gOps.calls==entry && gOps.count("cxPowerOff")==0);
-    /* A touch on the dark display: no activity, no pre-wake. */
+    /* A submission while dark: woken at the wake target, the slumber again one quiet second after its release. */
     gOps.calls.clear();
-    gPower.noteTouch();
-    runFor(500);
-    CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().touchWakes==0 && gOps.calls.empty());
-    /* A submission while dark: woken at the submit boost, the slumber again one quiet second after its release. */
     CHECK(gPower.acquire()==kIOReturnSuccess && gPower.phase()==A830PowerActive && !gPower.screenSlept());
     CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.lastArgs.rsccWake && !gOps.lastArgs.cxLost);
     ++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
@@ -359,14 +360,14 @@ static void testScreenRule()
     CHECK(gPower.phase()==A830PowerActive);
     runFor(100);
     CHECK(gPower.phase()==A830PowerSlumber && gPower.screenSlept() && gPower.stats().screenEntries==2);
-    /* The display back: woken in the next tick at the touch boost, counted as a screen wake. */
+    /* The display back: woken in the next tick at the wake target, counted as a screen wake. */
     gOps.calls.clear();
     gPower.setScreenOff(false,gEnv.now);
     gPower.tick(gEnv.now);
     CHECK(gPower.phase()==A830PowerActive && !gPower.screenSlept() && gPower.stats().screenWakes==1);
-    CHECK(gOps.lastArgs.level==7 && gOps.lastArgs.bus==6 && gOps.index("gmuStart")<gOps.index("cpStart") &&
+    CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.index("gmuStart")<gOps.index("cpStart") &&
           gOps.count("cxPowerOn")==0 && gOps.count("secureResume")==1);
-    /* On again: P0, no sleep however quiet; touches count as activity again. */
+    /* On again: P0, no sleep however quiet. */
     runFor(3000);
     CHECK(gPower.phase()==A830PowerActive && gPower.stats().screenEntries==2);
     /* Work in flight when the display goes off: no slumber until it retired and a quiet second passed. */
@@ -464,16 +465,12 @@ static void testScreenRule()
         CHECK(gPower.phase()==A830PowerSlumber && gPower.stats().entries==1 && gPower.stats().screenEntries==(p1?0u:1u));
     }
 
-    /* Without the rule: the screen state is ignored, touches count as before, P0 never sleeps. */
+    /* Without the rule: the screen state is ignored, P0 never sleeps. */
     boot(A830PowerConfig{});
     gPower.setScreenOff(true,gEnv.now);
     CHECK(!gPower.screenOff());
     runFor(5000);
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
-    const uint64_t before=gPower.lastActivityNs();
-    gEnv.now+=1000000;
-    gPower.noteTouch();
-    CHECK(gPower.lastActivityNs()>before);
 }
 
 static void testRecoveryInterface()
@@ -554,14 +551,13 @@ static void testSuspend()
     bootSuspend(A830PowerConfig{});
     CHECK(gPower.suspend(&info)==kIOReturnSuccess && gOps.calls==entry && gPower.phase()==A830PowerSlumber);
     CHECK(gPower.suspended() && !gPower.cxOn() && gPower.cxLost() && !info.alreadyAsleep && !gEnv.locked);
-    /* Shut: no tick or touch wakes it; a submission waits suspendWaitMs without the mutex, then fails. */
+    /* Shut: no tick wakes it; a submission waits suspendWaitMs without the mutex, then fails. */
     gOps.calls.clear();
     const size_t logged=gHw.log.size();
-    gPower.noteTouch();
     runFor(3000);
     const uint64_t before=gEnv.now;
     CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.holders()==0 && gEnv.now-before>=5000ull*1000000);
-    CHECK(gPower.wake(A830WakeTouch)==kIOReturnNotResponding && !gPower.accessBegin(false));
+    CHECK(gPower.wake(A830WakeScreen)==kIOReturnNotResponding && !gPower.accessBegin(false));
     CHECK(gOps.calls.empty() && gHw.log.size()==logged && !gEnv.locked);
     CHECK(gPower.suspend(&info)==kIOReturnSuccess && info.alreadyAsleep && gOps.calls.empty());
     CHECK(gPower.resume(true,nullptr)==kIOReturnSuccess && gOps.calls==wake && gPower.phase()==A830PowerActive);
@@ -630,7 +626,7 @@ int main()
     testSlumberSequence();
     testCxStillOnAndKeep();
     testAhbTimeout();
-    testTouchPrewake();
+    testWakeTarget();
     testAborts();
     testFailures();
     testIfpc();

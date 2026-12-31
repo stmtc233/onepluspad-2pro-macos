@@ -27,7 +27,6 @@
 #include <Sm8750Irq.h>
 
 extern "C" void sm8750_cpu_input_boost(void);
-extern "C" void sm8750_gpu_input_boost(void);
 extern "C" void sm8750_display_input(void);   // the panel leaves the 30 Hz of a still picture (Sm8750Dpu)
 
 namespace {
@@ -546,7 +545,6 @@ bool deliverKey(const uint8_t *data,unsigned length) {
     static constexpr uint8_t none[8]{};
     if (__builtin_memcmp(data + 1, none, length - 1) || (data[0] == 5 && devices[0]->delivered.keys[1])) {
         sm8750_cpu_input_boost();
-        sm8750_gpu_input_boost();
         sm8750_display_input();
     }
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
@@ -562,7 +560,7 @@ bool deliverKey(const uint8_t *data,unsigned length) {
 bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
     auto *h = devices[1];
     if (!h) return false;
-    if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
+    if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_display_input(); }
     erhaimt::InputReport r;
     r.encode(last, now, surface, session.touchClock.next(erhaiuart::milliseconds() - session.touchEpoch));
     h->input->setLength(r.length);

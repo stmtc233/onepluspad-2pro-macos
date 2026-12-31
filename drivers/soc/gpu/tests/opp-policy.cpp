@@ -396,7 +396,7 @@ static void testSubmitWakeAccounting()
     CHECK(ns[0]==slept+53*Ms && ns[1]==ran+5*Ms);
 }
 
-/* Input during a tick, after the tick looked at it: the wait that follows does not sleep through it. */
+/* A wake request during a tick, after the tick ran: the wait that follows does not sleep through it. */
 static void testWakeDuringTick()
 {
     GovernedDesk g;
@@ -404,7 +404,7 @@ static void testWakeDuringTick()
     g.desk.run(nullptr,60);
     const uint64_t next=g.dcvs.serviceTick(gEnv.now);
     CHECK(next>gEnv.now);
-    g.dcvs.noteInput();
+    g.dcvs.noteCeiling();
     const uint64_t then=gEnv.now;
     g.power.waitService(next);
     CHECK(gEnv.now==then);
@@ -412,13 +412,13 @@ static void testWakeDuringTick()
     CHECK(gEnv.now==next);
 }
 
-static void testInputPrewakeAndBoost()
+static void testClosedLoopWakeAndCeilings()
 {
     constexpr uint64_t Ms=1000000ull;
     resetAll();
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     A830PowerConfig pc;
-    pc.slumber=A830SlumberFull;pc.idleMs=500;pc.touchPrewake=true;
+    pc.slumber=A830SlumberFull;pc.idleMs=500;
     CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
     CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     power.start(1,2);
@@ -431,48 +431,113 @@ static void testInputPrewakeAndBoost()
     CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==1 && power.phase()==A830PowerActive);
+    CHECK(dcvs.level()==1 && dcvs.bus()==2 && power.phase()==A830PowerActive);
 
-    // 1. Active GPU: sm8750_gpu_input_boost wakes thread and jumps to 734 MHz immediately, then drops on time at 300 ms.
-    const uint32_t wakesBefore=gEnv.wakes;
-    sm8750_gpu_input_boost();
-    CHECK(gEnv.wakes==wakesBefore+1);
-    const uint64_t boostStart=gEnv.now;
-    uint64_t next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000);
-    gEnv.now=boostStart+299*Ms;
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.khz(dcvs.level())==734000 && next==boostStart+300*Ms);
-    gEnv.now=boostStart+300*Ms;
-    dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.level()==1);
-
-    // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
+    // 1. Quiet past idleMs: active idle stays at 160 MHz / bus 2, enters slumber with exact 600 ms residency accounting, no short poll.
     const uint64_t activeBefore=dcvs.stats().levelNs[1];
     gEnv.now+=600*Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerSlumber);
     CHECK(dcvs.stats().levelNs[1]==activeBefore+600*Ms && dcvs.stats().levelNs[0]==0);
     gEnv.now+=600*Ms;
-    next=dcvs.serviceTick(gEnv.now);
-    CHECK(power.phase()==A830PowerSlumber);
-    CHECK(next>=gEnv.now+500*Ms);
+    uint64_t next=dcvs.serviceTick(gEnv.now);
+    CHECK(power.phase()==A830PowerSlumber && next>=gEnv.now+500*Ms);
 
-    // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
+    // 2. Real submission from slumber wakes atomically via A830WakeSubmit at the bin-2 level >= A830Governor::ResumeKhz (700000 -> 734000 kHz).
+    const uint32_t resumeKhz=dcvs.khz(dcvs.levelAtLeast(A830Governor::ResumeKhz));
+    CHECK(resumeKhz==734000);
     const uint64_t asleepBefore=dcvs.stats().levelNs[0],lowBefore=dcvs.stats().levelNs[1];
-    const uint32_t wakesSlumber=gEnv.wakes;
-    sm8750_gpu_input_boost();
-    CHECK(gEnv.wakes==wakesSlumber+1);
     gEnv.now+=1*Ms;
+    CHECK(power.acquire()==kIOReturnSuccess);
+    CHECK(power.phase()==A830PowerActive && dcvs.khz(gOps.lastArgs.level)==resumeKhz && gOps.lastArgs.bus==dcvs.busOf(gOps.lastArgs.level));
+    dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+    power.release();
     dcvs.serviceTick(gEnv.now);
-    CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
+    CHECK(dcvs.khz(dcvs.level())==resumeKhz);
     CHECK(dcvs.stats().levelNs[0]==asleepBefore+Ms && dcvs.stats().levelNs[1]==lowBefore);
 
-    // 4. Thermal/external ceiling still dominates touch boost.
+    // External ceiling lowered during the active resume clamps immediately to 525 MHz.
     adreno830_dcvs_set_ceiling(525000);
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==525000);
+    adreno830_dcvs_set_ceiling(0);
+
+    // 3. Light 120 Hz workload hands back cleanly from the 734 MHz resume to closed-loop A830Governor (<= 443 MHz / bus <= 4).
+    gEnv.now+=100*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.isIdle() && dcvs.level()==1 && dcvs.bus()==2);
+    Desk desk{dcvs};
+    const Desk::Load lightScroll={.kcycles=700,.startMs=0.5,.ahead=1};
+    desk.run(&lightScroll,5);
+    CHECK(dcvs.khz(dcvs.level())>=A830Governor::ResumeKhz);
+    desk.run(&lightScroll,1000);
+    CHECK(dcvs.khz(dcvs.level())<=443000 && dcvs.bus()<=4 && desk.fps()>119);
+
+    // 4. External ceiling lowered before a slumber wake caps A830WakeSubmit at 525 MHz, even with a stale higher targetLevel_.
+    CHECK(power.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+    power.setTarget(dcvs.levelAtLeast(resumeKhz),dcvs.busOf(dcvs.levelAtLeast(resumeKhz)));
+    adreno830_dcvs_set_ceiling(525000);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(power.acquire()==kIOReturnSuccess);
+    CHECK(dcvs.khz(gOps.lastArgs.level)==525000 && gOps.lastArgs.bus==dcvs.busOf(gOps.lastArgs.level));
+    power.release();
+    adreno830_dcvs_set_ceiling(0);
+
+    // 5. Screen wake (A830WakeScreen) wakes at wakeTarget (734 MHz), and a same-tick external ceiling caps it at 525 MHz even with stale targetLevel_.
+    CHECK(power.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(power.wake(A830WakeScreen)==kIOReturnSuccess);
+    CHECK(dcvs.khz(gOps.lastArgs.level)==resumeKhz && gOps.lastArgs.bus==dcvs.busOf(gOps.lastArgs.level));
+    {
+        resetAll();
+        A830PowerState spower;A830Recovery srecovery;A830Dcvs sdcvs;
+        A830PowerConfig spc;spc.screenSlumber=A830SlumberCxKeep;spc.screenIdleMs=100;
+        CHECK(spower.init(spc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+        CHECK(srecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&spower)==kIOReturnSuccess);
+        spower.start(1,2);
+        CHECK(sdcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&spower,&srecovery,&sensors)==kIOReturnSuccess);
+        CHECK(sdcvs.start()==kIOReturnSuccess);
+        pagani_screen_state=1u;
+        sdcvs.serviceTick(gEnv.now);
+        gEnv.now+=200*Ms;
+        sdcvs.serviceTick(gEnv.now);
+        CHECK(spower.phase()==A830PowerSlumber && spower.screenSlept());
+        // Stale higher ordinary target + lowered external ceiling + display-on all arriving in the same serviceTick():
+        const uint8_t high=sdcvs.levelAtLeast(resumeKhz);
+        spower.setTarget(high,sdcvs.busOf(high));
+        adreno830_dcvs_set_ceiling(525000);
+        pagani_screen_state=2u;
+        sdcvs.serviceTick(gEnv.now);
+        CHECK(spower.phase()==A830PowerActive && sdcvs.khz(gOps.lastArgs.level)==525000 && gOps.lastArgs.bus==sdcvs.busOf(gOps.lastArgs.level));
+        adreno830_dcvs_set_ceiling(0);
+        pagani_screen_state=0u;
+    }
+
+    // 6. Fixed mode sets wakeTarget to fixedLevel() (distinct from initialLevel and governor resume), and obeys external ceiling.
+    resetAll();
+    A830PowerState fpower;A830Recovery frecovery;A830Dcvs fdcvs;
+    CHECK(fpower.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(frecovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&fpower)==kIOReturnSuccess);
+    fpower.start(2,2);
+    A830DcvsConfig fc;
+    fc.governor=false;fc.fixedLevel=4;fc.acd=true;fc.initialLevel=2;fc.initialBus=2;
+    CHECK(fdcvs.init(fc,table,gIo,gPowerEnv,gDcvsOps,&fpower,&frecovery,&sensors)==kIOReturnSuccess);
+    CHECK(fdcvs.start()==kIOReturnSuccess);
+    fdcvs.serviceTick(gEnv.now);
+    CHECK(fpower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+    fpower.setTarget(2,fdcvs.busOf(2));
+    fdcvs.serviceTick(gEnv.now);
+    CHECK(fpower.acquire()==kIOReturnSuccess);
+    CHECK(gOps.lastArgs.level==4 && gOps.lastArgs.bus==fdcvs.busOf(4));
+    fpower.release();
+    CHECK(fpower.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+    fpower.setTarget(4,fdcvs.busOf(4));
+    adreno830_dcvs_set_ceiling(342000);
+    fdcvs.serviceTick(gEnv.now);
+    CHECK(fpower.acquire()==kIOReturnSuccess);
+    CHECK(fdcvs.khz(gOps.lastArgs.level)==342000 && gOps.lastArgs.bus==fdcvs.busOf(gOps.lastArgs.level));
+    fpower.release();
     adreno830_dcvs_set_ceiling(0);
 }
 
@@ -491,8 +556,8 @@ int main()
     testIdleAndResume();
     testIdleRace();
     testWakeDuringTick();
-    testInputPrewakeAndBoost();
+    testClosedLoopWakeAndCeilings();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
-                "input pre-wake and boost\n");
+                "closed-loop wake and ceilings\n");
 }

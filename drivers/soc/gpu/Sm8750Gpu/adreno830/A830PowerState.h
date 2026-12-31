@@ -8,7 +8,7 @@
 
 /* GPU power state machine of the A830 (ARCHITECTURE 4.17, IMPLEMENTATION_PLAN M13 e/f): P0 (default) keeps CX, the GMU
  * and GX up and only lets the DCVS drop to the floor level; P1 slumber powers the GPU down after 250 ms without work
- * (sequence S1..S10, or S1..S9 for the CX-keeping variant) and wakes it on the next submission or, earlier, on a touch;
+ * (sequence S1..S10, or S1..S9 for the CX-keeping variant) and wakes it on the next submission;
  * P2 runs the GMU with IFPC. The screen rule (config.screenSlumber, pagani-screenoff bits 1 and 3) adds the same slumber
  * while the display is off, under P0 too: entered once the display has been off and the GPU quiet for screenIdleMs, left at
  * the next submission or as soon as the display comes back. The same bring-up operations serve the wake path here and the
@@ -127,7 +127,7 @@ enum A830PowerPhase : uint8_t {
 enum A830SlumberMode : uint8_t {A830SlumberOff,A830SlumberFull,A830SlumberCxKeep};
 /* UniXNU-piano (A830Suspend.h): A830WakeSuspend is the system suspend's own wake (a CX-keeping slumber on its way to the full one),
  * the only one a shut suspend gate lets through. */
-enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeTouch,A830WakeIfpc,A830WakeExplicit,A830WakeScreen,A830WakeSuspend};
+enum A830WakeReason : uint8_t {A830WakeSubmit,A830WakeIfpc,A830WakeExplicit,A830WakeScreen,A830WakeSuspend};
 
 /* Fault causes reported to A830Recovery (also the step of a "GPU LOST S15.<cause>" row). */
 enum A830FaultCause : uint8_t {
@@ -156,14 +156,13 @@ enum : uint16_t {
 struct A830PowerConfig {
     uint8_t slumber=A830SlumberOff;   /* P1 (M13 e); Off is P0, the design default */
     bool ifpc=false;                  /* P2 (M13 f): idle level IFPC, HFI FEATURE_CTRL{9,1,0x1680} */
-    bool touchPrewake=true;           /* a touch while asleep wakes the GPU before the first submission */
     uint8_t defaultLevel=2,defaultBus=2;   /* PREPARE_SLUMBER {bw = default bus | 0xFFFF0000, freq = default level} */
     uint32_t idleMs=250;              /* no submission and everything retired for this long: slumber */
     uint32_t drainUs=100000;          /* a transition waits this long for activity/access holders to leave */
     bool ahbTimeout=false;            /* M13 c: CX_AHB_{AON,GMU,CP,VBIF_SMMU,HOST}_CNTL = 0x1B12 after each CX power-up */
     /* Slumber while the display is off (pagani-screenoff bit 1: CxKeep, with bit 3: Full; the board's knob): the system turned
      * the display off (setScreenOff, from pagani_screen_state) and the GPU was quiet for screenIdleMs since then and since its
-     * last work. Meanwhile touches neither count as activity nor pre-wake; a submission wakes it as always, and the display
+     * last work. A submission wakes it as always, and the display
      * coming back wakes it at once (A830WakeScreen). A failed entry or wake goes to the recovery, after which the rule applies
      * again. Off: the screen state is not looked at. */
     uint8_t screenSlumber=A830SlumberOff;
@@ -174,7 +173,7 @@ struct A830PowerConfig {
 };
 
 struct A830PowerStats {
-    uint32_t entries,aborts,failures,wakes,touchWakes,ifpcCycles;
+    uint32_t entries,aborts,failures,wakes,ifpcCycles;
     uint32_t lastWakeUs,maxWakeUs,lastEntryUs;
     uint64_t sleptNs;                 /* total time in Slumber */
     uint16_t lastStep;                /* step of the last failure (A830SlumberStep* / A830WakeStep*) */
@@ -200,12 +199,11 @@ public:
     bool accessBegin(bool gx);
     void accessEnd(bool gx);
 
-    /* Service thread: idle -> slumber, touch pre-wake, IFPC switch, the screen rule. Returns the next deadline it needs (ns). */
+    /* Service thread: idle -> slumber, screen wake, IFPC switch, the screen rule. Returns the next deadline it needs (ns). */
     uint64_t tick(uint64_t now);
     /* The service thread between two ticks: until wakeService() (any context) or deadlineNs. A wake that came during the tick counts. */
     void waitService(uint64_t deadlineNs);
     void wakeService();
-    void noteTouch();                       /* a touch was seen (service thread, from the DCVS touch sampler) */
     /* The display's power as the DCVS service thread read it (pagani_screen_state bit 0) at `now`; ignored without
      * config.screenSlumber. screenSlept: the GPU sleeps and the display was off when it went to sleep (the display coming back
      * wakes it). */
@@ -214,7 +212,7 @@ public:
     bool screenSlept() const {return __atomic_load_n(&screenSlept_,__ATOMIC_ACQUIRE);}
     IOReturn wake(A830WakeReason reason);   /* takes the mutex; no-op when Active */
     /* The system suspend (A830Suspend.h). suspend() shuts the gate (acquire() then waits for resume() instead of waking the GPU; no
-     * touch, screen or IFPC wake; tick() does nothing), waits for the GPU to be quiet (no holder, everything in flight retired or
+     * screen or IFPC wake; tick() does nothing), waits for the GPU to be quiet (no holder, everything in flight retired or
      * failed by a recovery: a hang is the hang detection's and the recovery's, which end it) and enters the full slumber, from a
      * CX-keeping one through a wake. No deadline of its own: it ends with the GPU down, the entry failed (kIOReturnIOError: fail()
      * gave the GPU to the recovery) or the GPU lost (kIOReturnNotResponding). On a failure the gate is open again. Thread context;
@@ -227,9 +225,9 @@ public:
     IOReturn enterSlumber(uint8_t mode);    /* takes the mutex; S1..S10 (Full) or S1..S9 (CxKeep) */
     void setIfpc(bool enable);              /* applied by the next idle power cycle (the GMU must restart) */
 
-    /* DCVS: the level of the next GMU start (HFI M9), and the start level after a submission/touch wake (boosts). */
+    /* DCVS: the level of the next GMU start (HFI M9), and the start level after a submission or display-on wake. */
     void setTarget(uint8_t level,uint8_t bus);
-    void setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus);
+    void setWakeTarget(uint8_t level,uint8_t bus);
     void noteVoted(uint8_t level,uint8_t bus);   /* a GX_BW_PERF_VOTE was acknowledged */
     /* Recovery (A830Recovery, mutex held by the caller): Recovering drains the holders (config.drainUs); endRecovery
      * returns to Active (ok) or Lost; markLost is final. */
@@ -313,9 +311,10 @@ private:
     bool serviceWoken_=false;   /* since the service thread's last wait; also its wait channel */
     uint64_t lastActivity_=0,upSince_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
     uint32_t seenSubmitted_=0;
-    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+    uint8_t targetLevel_=2,targetBus_=2;
+    uint16_t wakeTarget_=0;   /* packed uint16_t(level) | uint16_t(bus) << 8, published atomically */
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
-    bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
+    bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false;
     bool initialized_=false;
     /* the screen rule (config.screenSlumber) */
     bool screenOff_=false,screenSlept_=false,screenEntering_=false;

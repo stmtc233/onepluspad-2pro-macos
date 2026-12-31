@@ -54,12 +54,12 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;stats_={};
     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
-    cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
+    cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
     suspended_=serviceWoken_=false;
     upSince_=0;
     targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
-    submitLevel_=submitBus_=touchLevel_=touchBus_=0;
+    __atomic_store_n(&wakeTarget_,0u,__ATOMIC_RELEASE);
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -197,46 +197,30 @@ void A830PowerState::wakeService()
     env_.wakeEvent(env_.context,&serviceWoken_);
 }
 
-void A830PowerState::noteTouch()
-{
-    /* The screen rule: a touch on the dark display (a pocket, a sleeve) is no activity and no reason to wake the GPU. */
-    if(config_.screenSlumber!=A830SlumberOff && screenOff())return;
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
-    touchPending_=true;
-}
-
 void A830PowerState::setScreenOff(bool off,uint64_t now)
 {
     if(config_.screenSlumber==A830SlumberOff || off==screenOff())return;
-    if(off) {screenOffAt_=now;touchPending_=false;}
+    if(off)screenOffAt_=now;
     __atomic_store_n(&screenOff_,off,__ATOMIC_RELEASE);
 }
 
 uint64_t A830PowerState::tick(uint64_t now)
 {
-    /* UniXNU-piano: the system suspend owns the GPU until resume(): no slumber, no pre-wake, no IFPC cycle. */
-    if(suspended()) {touchPending_=false;return now+NsPerS;}
+    /* UniXNU-piano: the system suspend owns the GPU until resume(): no slumber, no screen wake, no IFPC cycle. */
+    if(suspended())return now+NsPerS;
     const uint64_t idleNs=uint64_t(config_.idleMs)*NsPerMs;
     switch(phase()) {
     case A830PowerSlumber:
         /* The display came back while the GPU slept through it being off: wake now, before its first frame waits for it. */
         if(screenSlept() && !screenOff()) {
-            touchPending_=false;
             wake(A830WakeScreen);
             return now+idleNs;
         }
-        if(touchPending_ && config_.touchPrewake) {
-            touchPending_=false;
-            wake(A830WakeTouch);
-            return now+idleNs;
-        }
-        touchPending_=false;
         if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+NsPerS;}
         return nextSlumberRow_;
     case A830PowerActive: break;
-    default: touchPending_=false;return now+NsPerS;
+    default: return now+NsPerS;
     }
-    touchPending_=false;
     /* A seqno written since the last look is activity even if the writer did not stamp it (release()). */
     const uint32_t submitted=ops_.lastSubmitted(ops_.context);
     if(submitted!=seenSubmitted_) {seenSubmitted_=submitted;__atomic_store_n(&lastActivity_,now,__ATOMIC_RELEASE);}
@@ -300,9 +284,9 @@ void A830PowerState::setTarget(uint8_t level,uint8_t bus)
     __atomic_store_n(&targetBus_,bus,__ATOMIC_RELAXED);
 }
 
-void A830PowerState::setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus)
+void A830PowerState::setWakeTarget(uint8_t level,uint8_t bus)
 {
-    submitLevel_=submitLevel;submitBus_=submitBus;touchLevel_=touchLevel;touchBus_=touchBus;
+    __atomic_store_n(&wakeTarget_,uint16_t(uint16_t(level)|uint16_t(bus)<<8),__ATOMIC_RELEASE);
 }
 
 void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
@@ -523,9 +507,12 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     setPhase(A830PowerWaking);
     const uint64_t begin=env_.nowNs(env_.context);
     uint8_t level=targetLevel(),bus=targetBus();
-    if(reason==A830WakeSubmit && submitLevel_>level) {level=submitLevel_;bus=submitBus_;}
-    /* A touch, or the display coming back (its first frames follow), starts the GMU at the touch boost level. */
-    if((reason==A830WakeTouch || reason==A830WakeScreen) && touchLevel_>level) {level=touchLevel_;bus=touchBus_;}
+    /* A submission, or the display coming back (its first frames follow), starts the GMU at the wake target level. */
+    if(reason==A830WakeSubmit || reason==A830WakeScreen) {
+        const uint16_t wakeTarget=__atomic_load_n(&wakeTarget_,__ATOMIC_ACQUIRE);
+        const uint8_t wakeLevel=uint8_t(wakeTarget);
+        if(wakeLevel>level) {level=wakeLevel;bus=uint8_t(wakeTarget>>8);}
+    }
     uint16_t step=0,sub=0;
     const IOReturn result=bringUp(level,bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
     if(result!=kIOReturnSuccess) {
@@ -535,7 +522,6 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     }
     const uint64_t end=env_.nowNs(env_.context);
     ++stats_.wakes;
-    if(reason==A830WakeTouch)++stats_.touchWakes;
     if(reason==A830WakeScreen)++stats_.screenWakes;
     __atomic_store_n(&screenSlept_,false,__ATOMIC_RELEASE);
     stats_.lastWakeUs=uint32_t((end-begin)/NsPerUs);

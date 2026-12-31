@@ -52,8 +52,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     setAcd(config.acd);
     governor_=A830Governor{};
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
-    submits_=seenSubmits_=inputEvents_=inputSeen_=0;
-    lastSubmitNs_=touchUntil_=0;
+    submits_=seenSubmits_=0;
+    lastSubmitNs_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
@@ -62,7 +62,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
         externalCeiling_=khz?levelAtMost(khz):0;
     }
     power_->setTarget(level_,bus_);
-    updateWakeTargets();
+    updateWakeTarget();
     initialized_=true;started_=false;
     return kIOReturnSuccess;
 }
@@ -84,6 +84,7 @@ void A830Dcvs::setAcd(bool running)
     knobCeiling_=levelAtMost(maxKhz);
     stats_.ceilingWhy=why;
     if(floor_>knobCeiling_)floor_=knobCeiling_;
+    if(initialized_)updateWakeTarget();
 }
 
 IOReturn A830Dcvs::start()
@@ -162,12 +163,12 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
     return uint32_t(vote)<<16|1u<<8;
 }
 
-void A830Dcvs::updateWakeTargets()
+void A830Dcvs::updateWakeTarget()
 {
     const uint8_t top=ceiling();
-    const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
-    const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
-    power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+    const uint8_t level=config_.governor?min8(max8(levelAtLeast(governor_.khz()),floor_),top):fixedLevel();
+    if(power_->targetLevel()>top)power_->setTarget(top,busOf(top));
+    power_->setWakeTarget(level,busOf(level));
 }
 
 /* ---- hooks -------------------------------------------------------------------------------------------------------- */
@@ -182,12 +183,6 @@ void A830Dcvs::noteSubmit()
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
     if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))power_->wakeService();
-}
-
-void A830Dcvs::noteInput()
-{
-    __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
-    power_->wakeService();
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
@@ -235,23 +230,20 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
     if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
         knobCeiling_=1;floor_=1;
-        updateWakeTargets();
+        updateWakeTarget();
     }
     /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
     {
         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
         const uint8_t want=khz?levelAtMost(khz):0;
-        if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
+        if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTarget();}
     }
-    /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
+    /* 2. The display's power (the screen rule, pagani-screenoff bit 1). */
     if(power_->config().screenSlumber!=A830SlumberOff) {
         const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
-        /* The display is back: its first frames get the touch boost. */
-        if(!off && power_->screenOff())touchUntil_=now+ms(config_.touchHoldMs);
         power_->setScreenOff(off,now);
     }
-    sampleInput(now);
-    /* 3. Slumber, pre-wake, IFPC switch. */
+    /* 3. Slumber, screen wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
     if(active) {
@@ -269,21 +261,21 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
         const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
         if(!haveSample_ || now-lastSample_>=period())window(now);
-        const uint8_t level=wanted(now);
+        const uint8_t level=wanted();
         vote(now,level,busOf(level),lastBusyPermille_);
         seenSubmits_=submits;
-        const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
-        lookAt(lastSample_+period());
-        lookAt(touchUntil_);
+        const uint64_t sampleAt=lastSample_+period();
+        if(sampleAt>now && sampleAt<next)next=sampleAt;
         /* A submission that still saw the GPU busy woke nobody. */
         if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
     } else {
-        /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
-         * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+        /* Asleep, or being recovered: no register, no vote. The next GMU start uses target (HFI M9); A830PowerState raises
+         * it to wakeTarget_ for a submission or display-on wake. */
         haveSample_=false;
         governor_.pause();
+        updateWakeTarget();
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
-        const uint8_t level=wanted(now);
+        const uint8_t level=wanted();
         power_->setTarget(level,busOf(level));
     }
     /* 5. Hang watchdog every 500 ms while work is in flight. */
@@ -296,17 +288,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
     if(nextStatus_<next)next=nextStatus_;
     return next>now?next:now+ms(1);
-}
-
-void A830Dcvs::sampleInput(uint64_t now)
-{
-    const uint32_t inputs=__atomic_load_n(&inputEvents_,__ATOMIC_ACQUIRE);
-    if(inputs==inputSeen_)return;
-    inputSeen_=inputs;
-    /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
-    if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
-    touchUntil_=now+ms(config_.touchHoldMs);
-    power_->noteTouch();
 }
 
 uint64_t A830Dcvs::readBusy()
@@ -369,18 +350,17 @@ void A830Dcvs::window(uint64_t now)
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
         governor_.pause();
-        updateWakeTargets();
+        updateWakeTarget();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;
     }
     governor_.window(now,clock,lastBusyPermille_);
 }
 
-uint8_t A830Dcvs::wanted(uint64_t now) const
+uint8_t A830Dcvs::wanted() const
 {
     if(!config_.governor)return fixedLevel();
-    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
-    if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
+    const uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
     return min8(level,ceiling());
 }
 
@@ -497,11 +477,6 @@ extern "C" bool adreno830_dcvs_busy(A830DcvsBusy *out)
 extern "C" void adreno830_dcvs_submit(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteSubmit();
-}
-
-extern "C" void sm8750_gpu_input_boost(void)
-{
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
 }
 
 extern "C" void adreno830_dcvs_park(void)
