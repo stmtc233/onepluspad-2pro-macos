@@ -1,16 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dev <dev@local>
-Date: Thu, 31 Dec 2026 11:57:44 +0800
-Subject: [PATCH] vm: batch WIMG TLB and PoC cache maintenance
+Date: Thu, 31 Dec 2026 12:35:00 +0800
+Subject: [PATCH] vm: batch WIMG TLB, cache maintenance, and purgeable UPL commit
 
 On 4 KiB non-coherent arm64 without PPL (__ARM_PTE_PHYSMAP__ == 0),
-IOSurface prepare and release hit three pmap bottlenecks:
+IOSurface prepare and release hit four VM/pmap bottlenecks:
 
 1. pmap_batch_set_cache_attributes() fell back to per-page
    pmap_set_cache_attributes_internal() for non-UPL lists
    (vm_object_reap_freelist, vm_object_change_wimg_mode). Stage managed
    non-fictitious pages in 128-page stack chunks (matching V_O_R_MAX_BATCH)
-   and run them through the batched three-pass path.
+   and run them through the batched three-pass path. Also prefetch
+   pv_head_table and pp_attr_table 8 pages ahead in Pass 1 to hide DRAM
+   latency on random per-page cache-attribute updates.
 
 2. Pass 2 acquired pvh_lock and issued per-page TLBI even for large
    batches whose mappings are all native EL1&0 page tables. Track
@@ -26,19 +28,29 @@ IOSurface prepare and release hit three pmap bottlenecks:
    64-page chunks with one dmb sy and one dsb sy per chunk under
    disable_preemption()/enable_preemption().
 
+4. upl_commit_range() disabled fast_path_possible and sequential memq
+   walking for VM_PURGABLE_VOLATILE and VM_PURGABLE_EMPTY objects, forcing
+   IOMemoryDescriptor::complete() on evicted IOSurfaces into per-page
+   vm_page_lookup() hash probes and vm_page_do_delayed_work() queue-lock
+   batches while holding vm_object_lock exclusively. Allow the batched
+   fast path and guarded memq walk for full-size UPL_LITE IO-wire commits,
+   setting UPL_COMMIT_INACTIVATE for EMPTY and applying the purgeable
+   counter and ledger deltas once under vm_page_queue_lock.
+
 Keep zero-fill before vm_object_set_pmap_cache_attr() (do not touch
 vm_pageout.c): with __ARM_PTE_PHYSMAP__ == 0, zeroing after switching to
 VM_WIMG_WCOMB forces bzero_phys_internal() through per-page
 pmap_map_cpu_windows_copy()/pmap_unmap_cpu_windows_copy().
 ---
- osfmk/arm/pmap/pmap.c | 298 ++++++++++++++++++++++++++++++++++--------
- 1 file changed, 242 insertions(+), 56 deletions(-)
+ osfmk/arm/pmap/pmap.c | 309 +++++++++++++++++++++++++++++++++++++++++---------
+ osfmk/vm/vm_upl.c     |  60 ++++++++--
+ 2 files changed, 301 insertions(+), 68 deletions(-)
 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index fd1b5e3..198cc21 100644
+index c7e1188..8a53f07 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -990,6 +990,8 @@ typedef struct {
+@@ -938,6 +938,8 @@ typedef struct {
  	    state : 8,                      /* The current state of the update machine */
  	    tlb_flush_pass_needed : 1,      /* Tracking whether the tlb flush pass is necessary */
  	    cache_flush_pass_needed : 1,    /* Tracking whether the cache flush pass is necessary */
@@ -47,7 +59,7 @@ index fd1b5e3..198cc21 100644
  	:0;
  } batch_set_cache_attr_state_t;
  
-@@ -10928,6 +10930,98 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
+@@ -10706,6 +10708,100 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
   * @param page_list List of pages to be updated.
   * @param cacheattr The new cache attribute.
   */
@@ -57,6 +69,8 @@ index fd1b5e3..198cc21 100644
 +#define PMAP_BATCH_WIMG_CACHE_CHUNK_PAGES       64U
 +/* Match XNU non-range ARM64_FULL_TLB_FLUSH_THRESHOLD in pmap.c. */
 +#define PMAP_BATCH_WIMG_FULL_TLBI_PAGES         256U
++/* Hide DRAM latency on random pv_head_table / pp_attr_table probes in Pass 1. */
++#define PMAP_BATCH_WIMG_PREFETCH_DISTANCE       8U
 +
 +static void
 +pmap_batch_set_cache_attributes_upl(
@@ -146,7 +160,7 @@ index fd1b5e3..198cc21 100644
  void
  pmap_batch_set_cache_attributes(
  	const unified_page_list_t *page_list,
-@@ -10936,16 +11030,8 @@ pmap_batch_set_cache_attributes(
+@@ -10714,16 +10810,8 @@ pmap_batch_set_cache_attributes(
  	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_START, page_list, cacheattr, 0xCECC0DE0);
  
  	if (page_list->type != UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY) {
@@ -165,7 +179,7 @@ index fd1b5e3..198cc21 100644
  		unified_page_list_iterator_t iter;
  
  		for (unified_page_list_iterator_init(page_list, &iter);
-@@ -10953,14 +11039,19 @@ pmap_batch_set_cache_attributes(
+@@ -10731,14 +10819,19 @@ pmap_batch_set_cache_attributes(
  		    unified_page_list_iterator_next(&iter)) {
  			bool is_fictitious = false;
  			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
@@ -177,21 +191,21 @@ index fd1b5e3..198cc21 100644
 -#endif /* XNU_MONITOR */
 +			if (__improbable(is_fictitious || !pa_valid(ptoa(pn)))) {
 +				continue;
- 			}
++			}
 +			chunk[count++] = (upl_page_info_t){ .phys_addr = pn };
 +			if (count == PMAP_BATCH_WIMG_CHUNK_PAGES) {
 +				pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
 +				count = 0;
-+			}
-+		}
+ 			}
+ 		}
 +		if (count > 0) {
 +			pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
- 		}
++		}
 +		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
  		return;
  	}
  
-@@ -10968,24 +11059,7 @@ pmap_batch_set_cache_attributes(
+@@ -10746,24 +10839,7 @@ pmap_batch_set_cache_attributes(
  		return;
  	}
  
@@ -217,7 +231,7 @@ index fd1b5e3..198cc21 100644
  
  	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
  }
-@@ -11105,6 +11179,8 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10883,6 +10959,8 @@ pmap_batch_set_cache_attributes_internal(
  	uint64_t state = states.state;
  	bool tlb_flush_pass_needed = !!(states.tlb_flush_pass_needed);
  	bool cache_flush_pass_needed = !!(states.cache_flush_pass_needed);
@@ -226,7 +240,23 @@ index fd1b5e3..198cc21 100644
  
  	/* For verifying progress. */
  	__assert_only const uint64_t page_index_old = page_index;
-@@ -11154,6 +11230,13 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10904,6 +10982,15 @@ pmap_batch_set_cache_attributes_internal(
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
++			if (page_index + PMAP_BATCH_WIMG_PREFETCH_DISTANCE < page_cnt) {
++				const pmap_paddr_t pf_paddr = ptoa(user_page_list[page_index + PMAP_BATCH_WIMG_PREFETCH_DISTANCE].phys_addr);
++				if (__probable(pa_valid(pf_paddr))) {
++					const unsigned int pf_pai = pa_index(pf_paddr);
++					__builtin_prefetch(&pv_head_table[pf_pai], 1, 0);
++					__builtin_prefetch(&pp_attr_table[pf_pai], 1, 0);
++				}
++			}
++
+ 			const unsigned int pai = pa_index(paddr);
+ 
+ 			/* Lock the page. */
+@@ -10932,6 +11019,13 @@ pmap_batch_set_cache_attributes_internal(
  			if (wimg_bits_new != wimg_bits_prev) {
  				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
  				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
@@ -240,7 +270,7 @@ index fd1b5e3..198cc21 100644
  			}
  
  			if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new) ||
-@@ -11202,31 +11285,72 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10980,31 +11074,72 @@ pmap_batch_set_cache_attributes_internal(
  		 * the TLB for it.
  		 */
  		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE2, page_index);
@@ -331,7 +361,7 @@ index fd1b5e3..198cc21 100644
  		}
  
  #if HAS_FEAT_XS
-@@ -11276,7 +11400,6 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11054,7 +11189,6 @@ pmap_batch_set_cache_attributes_internal(
  		 * worry about enabling the ops here for AVP.
  		 */
  		enable_dc_mva_ops();
@@ -339,7 +369,7 @@ index fd1b5e3..198cc21 100644
  
  		while (page_index < page_cnt) {
  			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
-@@ -11294,19 +11417,80 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11072,19 +11206,80 @@ pmap_batch_set_cache_attributes_internal(
  
  #if XNU_MONITOR
  			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
@@ -423,7 +453,7 @@ index fd1b5e3..198cc21 100644
  #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
  
  		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
-@@ -11327,6 +11511,8 @@ pbscai_exit:
+@@ -11105,6 +11300,8 @@ pbscai_exit:
  	states_new.state = state;
  	states_new.tlb_flush_pass_needed = tlb_flush_pass_needed ? 1 : 0;
  	states_new.cache_flush_pass_needed = cache_flush_pass_needed ? 1 : 0;
@@ -432,3 +462,124 @@ index fd1b5e3..198cc21 100644
  	return states_new;
  }
  
+diff --git a/osfmk/vm/vm_upl.c b/osfmk/vm/vm_upl.c
+index 67237fe..9d5a879 100644
+--- a/osfmk/vm/vm_upl.c
++++ b/osfmk/vm/vm_upl.c
+@@ -624,6 +624,7 @@ upl_commit_range(
+ 	vm_page_t               nxt_page = VM_PAGE_NULL;
+ 	int                     fast_path_possible = 0;
+ 	int                     fast_path_full_commit = 0;
++	bool                    memq_walk = false;
+ 	int                     throttle_page = 0;
+ 	int                     unwired_count = 0;
+ 	int                     local_queue_count = 0;
+@@ -783,20 +784,34 @@ process_upl_to_commit:
+ 
+ 	if ((upl->flags & UPL_IO_WIRE) &&
+ 	    !(flags & UPL_COMMIT_FREE_ABSENT) &&
+-	    !isVectorUPL &&
+-	    shadow_object->purgable != VM_PURGABLE_VOLATILE &&
+-	    shadow_object->purgable != VM_PURGABLE_EMPTY) {
++	    !isVectorUPL) {
+ 		if (!vm_page_queue_empty(&shadow_object->memq)) {
+-			if (shadow_object->internal && size == shadow_object->vo_size) {
++			const bool purgable_volatile = (shadow_object->purgable == VM_PURGABLE_VOLATILE);
++			const bool purgable_empty = (shadow_object->purgable == VM_PURGABLE_EMPTY);
++
++			if (purgable_empty) {
++				flags |= UPL_COMMIT_INACTIVATE;
++			}
++			if (shadow_object->internal &&
++			    (upl->flags & UPL_LITE) &&
++			    !(upl->flags & (UPL_KERNEL_OBJECT | UPL_SHADOWED)) &&
++			    offset == 0 &&
++			    upl->u_offset == 0 &&
++			    shadow_object->paging_offset == 0 &&
++			    size == shadow_object->vo_size) {
+ 				nxt_page = (vm_page_t)vm_page_queue_first(&shadow_object->memq);
+-				fast_path_full_commit = 1;
++				memq_walk = true;
++				if (!purgable_volatile && !purgable_empty &&
++				    shadow_object->resident_page_count == atop_64(xfer_size)) {
++					fast_path_full_commit = 1;
++				}
+ 			}
+ 			fast_path_possible = 1;
+ 
+ 			if (!VM_DYNAMIC_PAGING_ENABLED() && shadow_object->internal &&
+ 			    (shadow_object->purgable == VM_PURGABLE_DENY ||
+ 			    shadow_object->purgable == VM_PURGABLE_NONVOLATILE ||
+-			    shadow_object->purgable == VM_PURGABLE_VOLATILE)) {
++			    purgable_volatile)) {
+ 				throttle_page = 1;
+ 			}
+ 		}
+@@ -821,7 +836,15 @@ process_upl_to_commit:
+ 		if (upl->flags & UPL_LITE) {
+ 			unsigned int    pg_num;
+ 
+-			if (nxt_page != VM_PAGE_NULL) {
++			if (memq_walk) {
++				if (nxt_page == VM_PAGE_NULL ||
++				    vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)nxt_page)) {
++					nxt_page = VM_PAGE_NULL;
++					if (page_list == NULL) {
++						break;
++					}
++					goto commit_next_page;
++				}
+ 				m = nxt_page;
+ 				nxt_page = (vm_page_t)vm_page_queue_next(&nxt_page->vmp_listq);
+ 				target_offset = m->vmp_offset;
+@@ -832,7 +855,7 @@ process_upl_to_commit:
+ 			if (bitmap_test(upl->lite_list, pg_num)) {
+ 				bitmap_clear(upl->lite_list, pg_num);
+ 
+-				if (!(upl->flags & UPL_KERNEL_OBJECT) && m == VM_PAGE_NULL) {
++				if (!(upl->flags & UPL_KERNEL_OBJECT) && !memq_walk && m == VM_PAGE_NULL) {
+ 					m = vm_page_lookup(shadow_object, obj_offset);
+ 				}
+ 			} else {
+@@ -920,8 +943,6 @@ process_upl_to_commit:
+ 				dwp->dw_mask |= (DW_clear_busy | DW_PAGE_WAKEUP);
+ 			}
+ 			if (fast_path_possible) {
+-				assert(m_object->purgable != VM_PURGABLE_EMPTY);
+-				assert(m_object->purgable != VM_PURGABLE_VOLATILE);
+ 				if (m->vmp_absent) {
+ 					assert(m->vmp_q_state == VM_PAGE_NOT_ON_Q);
+ 					assert(m->vmp_wire_count == 0);
+@@ -1243,8 +1264,6 @@ commit_next_page:
+ 	}
+ 
+ 	if (fast_path_possible) {
+-		assert(shadow_object->purgable != VM_PURGABLE_VOLATILE);
+-		assert(shadow_object->purgable != VM_PURGABLE_EMPTY);
+ 
+ 		if (local_queue_count || unwired_count) {
+ 			if (local_queue_count) {
+@@ -1309,6 +1328,23 @@ commit_next_page:
+ 			}
+ 			if (unwired_count) {
+ 				vm_page_wire_count -= unwired_count;
++				if (shadow_object->purgable == VM_PURGABLE_VOLATILE) {
++					counter_add(&vm_page_purgeable_count, unwired_count);
++					counter_add(&vm_page_purgeable_wired_count, -(int64_t)unwired_count);
++				}
++				if (shadow_object->internal &&
++				    (shadow_object->purgable == VM_PURGABLE_VOLATILE ||
++				    shadow_object->purgable == VM_PURGABLE_EMPTY)) {
++					ledger_t ledger = VM_OBJECT_LEDGER(shadow_object);
++					if (ledger) {
++						vmo_ledgers_t lidx = vm_object_ledger_tag_ledgers(shadow_object);
++						disable_preemption();
++						ledger_credit_nopreempt(ledger, lidx.vmo_volatile, ptoa_64(unwired_count));
++						ledger_debit_nopreempt(ledger, lidx.vmo_nonvolatile, ptoa_64(unwired_count));
++						ledger_debit_nopreempt(ledger, lidx.vmo_footprint, ptoa_64(unwired_count));
++						enable_preemption();
++					}
++				}
+ 				VM_CHECK_MEMORYSTATUS;
+ 			}
+ 			vm_page_unlock_queues();

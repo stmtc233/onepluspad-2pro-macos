@@ -10,11 +10,19 @@
 #define WIMG_CHUNK_PAGES        128U
 #define WIMG_CACHE_CHUNK_PAGES  64U
 #define WIMG_FULL_TLBI_PAGES    256U
+#define WIMG_PREFETCH_DISTANCE  8U
 #define HOST_PAGE_SIZE          4096ULL
 
 #define WIMG_DEFAULT            0x0U
 #define WIMG_USE_DEFAULT        0x80U
 #define WIMG_WCOMB              0x6U
+
+enum {
+	PURGE_NONVOLATILE = 0,
+	PURGE_VOLATILE = 1,
+	PURGE_EMPTY = 2,
+	PURGE_DENY = 3,
+};
 
 struct page_item {
 	uint32_t pn;
@@ -242,11 +250,141 @@ test_pass3_cache_chunks(void)
 	assert(l3.fallback_calls == 10 && l3.dmb_count == 10 && l3.dsb_count == 10 && l3.pages_flushed == 10);
 }
 
+static void
+run_pass1_prefetch(const struct page_item *items, unsigned page_cnt,
+    unsigned *prefetched, unsigned *skipped_invalid)
+{
+	*prefetched = 0;
+	*skipped_invalid = 0;
+	for (unsigned i = 0; i < page_cnt; i++) {
+		if (i + WIMG_PREFETCH_DISTANCE < page_cnt) {
+			unsigned pf = i + WIMG_PREFETCH_DISTANCE;
+			assert(pf < page_cnt);
+			if (items[pf].valid) {
+				(*prefetched)++;
+			} else {
+				(*skipped_invalid)++;
+			}
+		}
+	}
+}
+
+struct upl_sim_result {
+	bool fast_path_possible;
+	bool memq_walk;
+	bool fast_path_full_commit;
+	bool inactivate;
+	unsigned walked;
+	int64_t purgeable_delta;
+	int64_t purgeable_wired_delta;
+	int64_t ledger_volatile_delta;
+	int64_t ledger_nonvolatile_delta;
+	int64_t ledger_footprint_delta;
+};
+
+static void
+run_upl_commit_sim(int purgable, bool internal, bool lite, bool shadowed,
+    uint64_t resident_pages, uint64_t object_pages, bool has_page_list,
+    struct upl_sim_result *out)
+{
+	*out = (struct upl_sim_result){ 0 };
+	if (resident_pages == 0) {
+		return;
+	}
+	bool pv = (purgable == PURGE_VOLATILE);
+	bool pe = (purgable == PURGE_EMPTY);
+	out->inactivate = pe;
+	if (internal && lite && !shadowed) {
+		out->memq_walk = true;
+		if (!pv && !pe && resident_pages == object_pages) {
+			out->fast_path_full_commit = true;
+		}
+	}
+	out->fast_path_possible = true;
+	unsigned unwired = 0;
+	if (out->memq_walk) {
+		for (uint64_t i = 0; i < object_pages; i++) {
+			if (i >= resident_pages) {
+				if (!has_page_list) {
+					break;
+				}
+				continue;
+			}
+			out->walked++;
+			unwired++;
+		}
+	}
+	if (unwired > 0) {
+		if (pv) {
+			out->purgeable_delta += (int64_t)unwired;
+			out->purgeable_wired_delta -= (int64_t)unwired;
+		}
+		if (internal && (pv || pe)) {
+			int64_t bytes = (int64_t)((uint64_t)unwired * HOST_PAGE_SIZE);
+			out->ledger_volatile_delta += bytes;
+			out->ledger_nonvolatile_delta -= bytes;
+			out->ledger_footprint_delta -= bytes;
+		}
+	}
+}
+
+static void
+test_pass1_prefetch(void)
+{
+	struct page_item items[16];
+	for (unsigned i = 0; i < 16; i++) {
+		items[i] = (struct page_item){ .pn = i + 1, .fictitious = false, .valid = (i != 10 && i != 14) };
+	}
+	unsigned prefetched = 0, skipped = 0;
+	run_pass1_prefetch(items, 16, &prefetched, &skipped);
+	assert(prefetched == 6 && skipped == 2);
+
+	run_pass1_prefetch(items, 8, &prefetched, &skipped);
+	assert(prefetched == 0 && skipped == 0);
+}
+
+static void
+test_upl_purgeable_fast_path(void)
+{
+	struct upl_sim_result r;
+
+	/* VOLATILE full internal UPL_LITE: memq walk, no full_commit shortcut, exact counter+ledger deltas. */
+	run_upl_commit_sim(PURGE_VOLATILE, true, true, false, 16, 16, false, &r);
+	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && !r.inactivate);
+	assert(r.walked == 16 && r.purgeable_delta == 16 && r.purgeable_wired_delta == -16);
+	assert(r.ledger_volatile_delta == (int64_t)(16 * HOST_PAGE_SIZE));
+	assert(r.ledger_nonvolatile_delta == -(int64_t)(16 * HOST_PAGE_SIZE));
+	assert(r.ledger_footprint_delta == -(int64_t)(16 * HOST_PAGE_SIZE));
+
+	/* EMPTY sparse internal UPL_LITE: early break at resident_pages, inactivate, ledger delta, no purgeable_count change. */
+	run_upl_commit_sim(PURGE_EMPTY, true, true, false, 5, 16, false, &r);
+	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && r.inactivate);
+	assert(r.walked == 5 && r.purgeable_delta == 0 && r.purgeable_wired_delta == 0);
+	assert(r.ledger_volatile_delta == (int64_t)(5 * HOST_PAGE_SIZE));
+	assert(r.ledger_nonvolatile_delta == -(int64_t)(5 * HOST_PAGE_SIZE));
+	assert(r.ledger_footprint_delta == -(int64_t)(5 * HOST_PAGE_SIZE));
+
+	/* NONVOLATILE full internal UPL_LITE keeps fast_path_full_commit. */
+	run_upl_commit_sim(PURGE_NONVOLATILE, true, true, false, 16, 16, false, &r);
+	assert(r.fast_path_possible && r.memq_walk && r.fast_path_full_commit && !r.inactivate);
+	assert(r.walked == 16 && r.ledger_volatile_delta == 0 && r.purgeable_delta == 0);
+
+	/* NONVOLATILE sparse internal UPL_LITE disables fast_path_full_commit. */
+	run_upl_commit_sim(PURGE_NONVOLATILE, true, true, false, 8, 16, false, &r);
+	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && r.walked == 8);
+
+	/* Shadowed UPL disables memq_walk. */
+	run_upl_commit_sim(PURGE_VOLATILE, true, true, true, 16, 16, false, &r);
+	assert(r.fast_path_possible && !r.memq_walk && !r.fast_path_full_commit);
+}
+
 int
 main(void)
 {
 	test_non_upl_chunking();
+	test_pass1_prefetch();
 	test_pass2_tlbi();
 	test_pass3_cache_chunks();
+	test_upl_purgeable_fast_path();
 	return 0;
 }
