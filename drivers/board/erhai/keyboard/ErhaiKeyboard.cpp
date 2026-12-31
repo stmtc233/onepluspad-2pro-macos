@@ -608,18 +608,20 @@ void counts() {
     setCount("RxFIFOOverrunReads",publishedCounts.irqOverruns,irq.overrunReads);
 }
 bool deliverKey(const uint8_t *data,unsigned length) {
+    auto *h=devices[0];
+    if(!h || !h->input || !length || length>sizeof(h->delivered.keys)){++session.failedReports;return false;}
     // Letting go of a key changes nothing on screen, but for a modifier: Cmd-Tab switches when Cmd comes up.
     static constexpr uint8_t none[8]{};
-    if (__builtin_memcmp(data + 1, none, length - 1) || (data[0] == 5 && devices[0]->delivered.keys[1])) {
+    if (__builtin_memcmp(data + 1, none, length - 1) || (data[0] == 5 && h->delivered.keys[1])) {
         sm8750_cpu_input_boost();
         sm8750_gpu_input_boost();
         sm8750_display_input();
     }
-    auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+    h->input->setLength(length);
+    const bool sent=h->input->writeBytes(0,data,length)==length &&
+                    h->handleReport(h->input)==kIOReturnSuccess;
     if(sent) ++session.reports;
     else ++session.failedReports;
-    if(r)r->release();
     return sent;
 }
 
@@ -730,10 +732,12 @@ bool publishHid(unsigned i, IOHIDDevice *peer, uint64_t generation) {
     if(!h || !h->init()){if(h)h->release();return false;}
     h->trackpad=i!=0;
     if (peer) { peer->retain(); h->peer=peer; h->generation=generation; }
+    h->input = IOBufferMemoryDescriptor::withCapacity(
+        h->trackpad ? sizeof(erhaimt::InputReport::bytes) : sizeof(h->delivered.keys),kIODirectionNone);
+    if (!h->input) {h->release(); return false;}
     if (h->trackpad) {
         h->featureLock = IOLockAlloc();
-        h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
-        if (!h->featureLock || !h->input) {h->release(); return false;}
+        if (!h->featureLock) {h->release(); return false;}
         session.touchEpoch = erhaiuart::milliseconds();
         session.touchClock.reset();
         session.lastTouchRx = 0;
