@@ -1,0 +1,495 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index c7e1188..6437219 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11191,6 +11191,79 @@ pmap_set_cache_attributes(
+ #endif
+ }
+ 
++#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && \
++    !defined(APPLE_ARM64_ARCH_FAMILY) && (!defined(XNU_MONITOR) || !XNU_MONITOR)
++#define PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 8U
++
++/*
++ * Batched WIMG reset, recycle check, and NOENCRYPT clear for dying managed
++ * pages (vm_object_reap_pages -> vm_page_free_list_reaped).
++ *
++ * Keeps the full pvh_lock() serialization contract required for WIMG updates,
++ * reuses pmap_wimg_needs_sync(), and fuses WIMG + PP_ATTR_NOENCRYPT clearing
++ * into a single pp_attr_table atomic update while overlapping random
++ * pv_head_table / pp_attr_table DRAM misses via 8-ahead prefetch. Mapped or
++ * sync-requiring pages fall back to the standard per-page helpers in full
++ * (including pmap_recycle_page()).
++ */
++void
++pmap_batch_recycle_unmapped_pages(const ppnum_t *pns, unsigned int count, bool reset_wimg)
++{
++	for (unsigned int i = 0; i < count; i++) {
++		if (i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE < count) {
++			const pmap_paddr_t pf_pa = ptoa(pns[i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE]);
++			if (__probable(pa_valid(pf_pa))) {
++				const unsigned int pf_pai = pa_index(pf_pa);
++				__builtin_prefetch(pai_to_pvh(pf_pai), 0, 0);
++				__builtin_prefetch((const void *)(uintptr_t)&pp_attr_table[pf_pai], 1, 0);
++			}
++		}
++
++		const ppnum_t pn = pns[i];
++		const pmap_paddr_t pa = ptoa(pn);
++		if (__improbable(!pa_valid(pa))) {
++			/* Preserves upstream panic on unmanaged canonical pages. */
++			pmap_recycle_page(pn);
++			continue;
++		}
++
++		const unsigned int pai = pa_index(pa);
++		pvh_lock(pai);
++		if (__improbable(!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL))) {
++			pvh_unlock(pai);
++			if (reset_wimg) {
++				pmap_set_cache_attributes(pn, 0);
++			}
++			pmap_recycle_page(pn);
++			pmap_clear_noencrypt(pn);
++			continue;
++		}
++
++		const pp_attr_t attr = pp_attr_table[pai];
++		pp_attr_t clear_mask = 0;
++		if (reset_wimg) {
++			const unsigned int wimg_prev = (attr & PP_ATTR_WIMG_MASK) ?
++			    (attr & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
++			if (__improbable(pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT))) {
++				pvh_unlock(pai);
++				pmap_set_cache_attributes(pn, 0);
++				pmap_recycle_page(pn);
++				pmap_clear_noencrypt(pn);
++				continue;
++			}
++			clear_mask |= PP_ATTR_WIMG_MASK;
++		}
++#if DEVELOPMENT || DEBUG
++		clear_mask |= PP_ATTR_NOENCRYPT;
++#endif /* DEVELOPMENT || DEBUG */
++		if ((attr & clear_mask) != 0) {
++			ppattr_clear_bits(pai, clear_mask);
++		}
++		pvh_unlock(pai);
++	}
++}
++#endif /* defined(__arm64__) && !__ARM_PTE_PHYSMAP__ && !APPLE_ARM64_ARCH_FAMILY && !XNU_MONITOR */
++
+ /**
+  * Updates the page numbered ppnum to have attribute specified by attributes.
+  * If a TLB flush is necessary, it will be performed if perform_tlbi is true.
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb..302bd4a 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -5851,6 +5851,76 @@ vm_page_free_prepare_queues(
+ 	}
+ }
+ 
++#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && \
++    !defined(APPLE_ARM64_ARCH_FAMILY) && (!defined(XNU_MONITOR) || !XNU_MONITOR)
++#define VM_REAP_FAST_ENABLED 1
++#else
++#define VM_REAP_FAST_ENABLED 0
++#endif
++
++void
++vm_page_free_prepare_queues_reap_flush(unsigned int *active_removed)
++{
++	LCK_MTX_ASSERT(&vm_page_queue_lock, LCK_MTX_ASSERT_OWNED);
++
++#if VM_REAP_FAST_ENABLED
++	if (*active_removed != 0) {
++		const unsigned int n = *active_removed;
++		*active_removed = 0;
++		vm_page_active_count -= n;
++		vm_page_pageable_internal_count -= n;
++	}
++#else
++	(void)active_removed;
++#endif
++}
++
++void
++vm_page_free_prepare_queues_reap(
++	vm_object_t  object,
++	vm_page_t    mem,
++	unsigned int *active_removed)
++{
++	LCK_MTX_ASSERT(&vm_page_queue_lock, LCK_MTX_ASSERT_OWNED);
++	vm_object_lock_assert_exclusive(object);
++
++#if VM_REAP_FAST_ENABLED
++	/*
++	 * Only batch VM_PAGE_ON_ACTIVE_Q removals for internal non-compressor,
++	 * non-kernel objects. Inactive-internal removals touch per-page purgeable
++	 * token accounting (vm_purgeable_q_advance_all) and vm_page_balance_inactive()
++	 * and must stay on the exact upstream path.
++	 */
++	if (object->internal &&
++	    !is_kernel_object(object) &&
++	    object != compressor_object &&
++	    mem->vmp_q_state == VM_PAGE_ON_ACTIVE_Q &&
++	    !mem->vmp_laundry &&
++	    !mem->vmp_realtime &&
++	    !VM_PAGE_WIRED(mem) &&
++	    !mem->vmp_gobbled &&
++	    mem->vmp_on_specialq == VM_PAGE_SPECIAL_Q_EMPTY &&
++	    !vm_page_is_fictitious(mem)) {
++		VM_PAGE_CHECK(mem);
++		assert(mem->vmp_q_state != VM_PAGE_ON_FREE_Q);
++		assert(!mem->vmp_cleaning);
++		assert(VM_PAGE_OBJECT(mem) == object);
++		assert(mem->vmp_specialq.next == 0 && mem->vmp_specialq.prev == 0);
++		vm_page_queue_remove(&vm_page_queue_active, mem, vmp_pageq);
++		VM_PAGE_ZERO_PAGEQ_ENTRY(mem);
++		mem->vmp_q_state = VM_PAGE_NOT_ON_Q;
++		(*active_removed)++;
++		return;
++	}
++
++	vm_page_free_prepare_queues_reap_flush(active_removed);
++#else
++	(void)object;
++	(void)active_removed;
++#endif
++	vm_page_free_prepare_queues(mem);
++}
++
+ /*
+  * like vm_page_init, but we have to preserve fields related to phys page
+  */
+@@ -6057,6 +6127,178 @@ vm_page_free_list(vm_page_t freeq, bool prepare_object)
+ 	}
+ }
+ 
++#if VM_REAP_FAST_ENABLED
++extern void pmap_batch_recycle_unmapped_pages(const ppnum_t *pns, unsigned int count, bool reset_wimg);
++
++static void
++vm_page_free_reaped_run(
++	vm_object_t     object,
++	vm_page_t      *fast_pages,
++	ppnum_t        *fast_pns,
++	uint32_t       *fast_hashes,
++	unsigned int    n,
++	bool            reset_cache_attr,
++	vm_page_list_t *list)
++{
++	assert(object->resident_page_count >= n);
++
++	pmap_batch_recycle_unmapped_pages(fast_pns, n, reset_cache_attr);
++
++	for (unsigned int i = 0; i < n; i++) {
++		if (i + 4U < n && fast_pages[i + 4U]->vmp_hashed) {
++			const uint32_t pf_hash = fast_hashes[i + 4U];
++			__builtin_prefetch(&vm_page_buckets[pf_hash], 1, 0);
++			__builtin_prefetch(&vm_page_bucket_locks[pf_hash / BUCKETS_PER_LOCK], 1, 0);
++		}
++
++		vm_page_t mem = fast_pages[i];
++		if (mem->vmp_hashed) {
++			vm_page_hash_remove(mem, object);
++		}
++		vm_page_remove_internal(mem);
++		mem->vmp_tabled = FALSE;
++		mem->vmp_object = 0;
++		mem->vmp_offset = (vm_object_offset_t)-1;
++
++		vm_page_wakeup(VM_OBJECT_NULL, mem);
++		assert(mem->vmp_pageq.next == 0 && mem->vmp_pageq.prev == 0 &&
++		    mem->vmp_listq.next == 0 && mem->vmp_listq.prev == 0 &&
++		    mem->vmp_specialq.next == 0 && mem->vmp_specialq.prev == 0 &&
++		    mem->vmp_next_m == 0);
++		vm_page_reset_canonical(mem);
++		vm_page_list_push(list, mem);
++	}
++
++	object->resident_page_count -= n;
++	assert(object->resident_page_count >= object->wired_page_count);
++	counter_add(&vm_page_internal_count, -(int64_t)n);
++	if (object->purgable == VM_PURGABLE_VOLATILE) {
++		counter_add(&vm_page_purgeable_count, -(int64_t)n);
++	}
++
++	ledger_t ledger = VM_OBJECT_LEDGER(object);
++	if (ledger) {
++		const vmo_ledgers_t lidx = vm_object_ledger_tag_ledgers(object);
++		const ledger_amount_t bytes = ptoa_64(n);
++		disable_preemption();
++		if (object->purgable == VM_PURGABLE_NONVOLATILE ||
++		    object->purgable == VM_PURGABLE_DENY) {
++			ledger_debit_nopreempt(ledger, lidx.vmo_nonvolatile, bytes);
++			ledger_debit_nopreempt(ledger, lidx.vmo_footprint, bytes);
++		} else if (object->purgable == VM_PURGABLE_VOLATILE ||
++		    object->purgable == VM_PURGABLE_EMPTY) {
++			ledger_debit_nopreempt(ledger, lidx.vmo_volatile, bytes);
++		}
++		enable_preemption();
++	}
++}
++#endif /* VM_REAP_FAST_ENABLED */
++
++static inline void
++vm_page_free_list_reaped_fallback(vm_page_t freeq, bool reset_cache_attr)
++{
++	if (freeq == VM_PAGE_NULL) {
++		return;
++	}
++	if (reset_cache_attr) {
++		const unified_page_list_t pmap_batch_list = {
++			.page_slist = freeq,
++			.type = UNIFIED_PAGE_LIST_TYPE_VM_PAGE_LIST,
++		};
++		pmap_batch_set_cache_attributes(&pmap_batch_list, 0);
++	}
++	vm_page_free_list(freeq, TRUE);
++}
++
++void
++vm_page_free_list_reaped(vm_object_t object, vm_page_t freeq, bool reset_cache_attr)
++{
++	LCK_MTX_ASSERT(&vm_page_queue_lock, LCK_MTX_ASSERT_NOTOWNED);
++	LCK_MTX_ASSERT(&vm_page_queue_free_lock, LCK_MTX_ASSERT_NOTOWNED);
++
++	if (freeq == VM_PAGE_NULL) {
++		return;
++	}
++
++#if !VM_REAP_FAST_ENABLED
++	(void)object;
++	vm_page_free_list_reaped_fallback(freeq, reset_cache_attr);
++	return;
++#else
++	if (object == VM_OBJECT_NULL ||
++	    !object->internal ||
++	    object->object_is_shared_cache ||
++	    object->all_reusable ||
++	    is_kernel_object(object) ||
++	    object->set_cache_attr
++#if HAS_MTE
++	    || object == compressor_object ||
++	    vm_object_is_mte_mappable(object)
++#endif /* HAS_MTE */
++	    ) {
++		vm_page_free_list_reaped_fallback(freeq, reset_cache_attr);
++		return;
++	}
++
++	vm_object_lock_assert_exclusive(object);
++
++	while (freeq) {
++		vm_page_list_t list = { };
++		vm_page_t fast_pages[VMP_FREE_BATCH_SIZE];
++		ppnum_t fast_pns[VMP_FREE_BATCH_SIZE];
++		uint32_t fast_hashes[VMP_FREE_BATCH_SIZE];
++		unsigned int n = 0;
++
++		while ((list.vmpl_count + n) < VMP_FREE_BATCH_SIZE && freeq) {
++			vm_page_t mem = _vm_page_list_pop(&freeq);
++
++			if (__improbable(!mem->vmp_tabled ||
++			    !vm_page_is_canonical(mem) ||
++			    VM_PAGE_OBJECT(mem) != object ||
++			    mem->vmp_q_state != VM_PAGE_NOT_ON_Q ||
++			    VM_PAGE_WIRED(mem) ||
++			    mem->vmp_reusable ||
++			    mem->vmp_cleaning ||
++			    mem->vmp_laundry
++#if HAS_MTE
++			    || mem->vmp_using_mte
++#endif /* HAS_MTE */
++			    )) {
++				/* Append preceding fast run into the shared batch accumulator to match upstream order. */
++				if (n != 0) {
++					vm_page_free_reaped_run(object, fast_pages, fast_pns, fast_hashes, n, reset_cache_attr, &list);
++					n = 0;
++				}
++				if (reset_cache_attr && !vm_page_is_fictitious(mem)) {
++					pmap_set_cache_attributes(VM_PAGE_GET_PHYS_PAGE(mem), 0);
++				}
++				assert((mem->vmp_q_state == VM_PAGE_NOT_ON_Q) || VM_PAGE_WIRED(mem));
++				vm_page_free_prepare_object(mem);
++				if (vm_page_is_fictitious(mem)) {
++					vm_page_release_fictitious(mem);
++					continue;
++				}
++				pmap_clear_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem));
++				vm_page_list_push(&list, mem);
++				continue;
++			}
++
++			fast_pages[n] = mem;
++			fast_pns[n] = VM_PAGE_GET_PHYS_PAGE(mem);
++			fast_hashes[n] = mem->vmp_hashed ? vm_page_hash(object, mem->vmp_offset) : 0;
++			n++;
++		}
++
++		if (n != 0) {
++			vm_page_free_reaped_run(object, fast_pages, fast_pns, fast_hashes, n, reset_cache_attr, &list);
++		}
++		if (list.vmpl_count) {
++			vm_page_free_queue_enter_list(list, VMP_RELEASE_NONE);
++		}
++	}
++#endif /* VM_REAP_FAST_ENABLED */
++}
++
+ 
+ /*
+  *	vm_page_wire:
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index da261ba..de459d9 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -1734,8 +1734,18 @@ unsigned int vm_max_batch = 256;
+ 
+ #define BATCH_LIMIT(max)        (vm_max_batch >= max ? max : vm_max_batch)
+ 
++extern void vm_page_free_prepare_queues_reap_flush(unsigned int *active_removed);
++extern void vm_page_free_prepare_queues_reap(
++	vm_object_t  object,
++	vm_page_t    mem,
++	unsigned int *active_removed);
++extern void vm_page_free_list_reaped(
++	vm_object_t  object,
++	vm_page_t    freeq,
++	bool         reset_cache_attr);
++
+ static inline vm_page_t
+-vm_object_reap_freelist(vm_page_t local_free_q, bool do_disconnect, bool set_cache_attr)
++vm_object_reap_freelist(vm_object_t object, vm_page_t local_free_q, bool do_disconnect, bool set_cache_attr)
+ {
+ 	vm_page_t page;
+ 	if (local_free_q) {
+@@ -1747,17 +1757,12 @@ vm_object_reap_freelist(vm_page_t local_free_q, bool do_disconnect, bool set_cac
+ 			}
+ 		}
+ 
+-		if (set_cache_attr) {
+ #if HAS_MTE
++		if (set_cache_attr) {
+ 			assert(!local_free_q->vmp_using_mte);
+-#endif /* HAS_MTE */
+-			const unified_page_list_t pmap_batch_list = {
+-				.page_slist = local_free_q,
+-				.type = UNIFIED_PAGE_LIST_TYPE_VM_PAGE_LIST,
+-			};
+-			pmap_batch_set_cache_attributes(&pmap_batch_list, 0);
+ 		}
+-		vm_page_free_list(local_free_q, TRUE);
++#endif /* HAS_MTE */
++		vm_page_free_list_reaped(object, local_free_q, set_cache_attr);
+ 	}
+ 	return VM_PAGE_NULL;
+ }
+@@ -1773,6 +1778,7 @@ vm_object_reap_pages(
+ 	int             loop_count;
+ 	bool            disconnect_on_release;
+ 	bool            set_cache_attr_needed;
++	unsigned int    reaped_active = 0;
+ 	pmap_flush_context      pmap_flush_context_storage;
+ 
+ 	if (reap_type == REAP_DATA_FLUSH || reap_type == REAP_DATA_FLUSH_CLEAN) {
+@@ -1829,6 +1835,7 @@ restart_after_sleep:
+ 		next = (vm_page_t)vm_page_queue_next(&next->vmp_listq);
+ 
+ 		if (--loop_count == 0) {
++			vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 			vm_page_unlock_queues();
+ 
+ 			if (local_free_q) {
+@@ -1841,7 +1848,7 @@ restart_after_sleep:
+ 				 * and take a little break to avoid
+ 				 * hogging the page queue lock too long
+ 				 */
+-				local_free_q = vm_object_reap_freelist(local_free_q,
++				local_free_q = vm_object_reap_freelist(object, local_free_q,
+ 				    disconnect_on_release, set_cache_attr_needed);
+ 			} else {
+ 				mutex_pause(0);
+@@ -1855,11 +1862,12 @@ restart_after_sleep:
+ 		    reap_type == REAP_DATA_FLUSH_CLEAN ||
+ 		    reap_type == REAP_TERMINATE) {
+ 			if (p->vmp_busy || p->vmp_cleaning) {
++				vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 				vm_page_unlock_queues();
+ 				/*
+ 				 * free the pages reclaimed so far
+ 				 */
+-				local_free_q = vm_object_reap_freelist(local_free_q,
++				local_free_q = vm_object_reap_freelist(object, local_free_q,
+ 				    disconnect_on_release, set_cache_attr_needed);
+ 
+ 				if (set_cache_attr_needed) {
+@@ -1870,6 +1878,7 @@ restart_after_sleep:
+ 				goto restart_after_sleep;
+ 			}
+ 			if (p->vmp_laundry && reap_type != REAP_DATA_FLUSH_CLEAN) {
++				vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 				vm_pageout_steal_laundry(p, TRUE);
+ 			}
+ 		}
+@@ -1907,6 +1916,7 @@ restart_after_sleep:
+ 				continue;
+ 			}
+ 			if (p->vmp_laundry && !p->vmp_busy && !p->vmp_cleaning) {
++				vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 				vm_pageout_steal_laundry(p, TRUE);
+ 			}
+ 
+@@ -1926,6 +1936,7 @@ restart_after_sleep:
+ 				 * vm_pageout_scan() later.
+ 				 */
+ 				if (VM_PAGE_PAGEABLE(p)) {
++					vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 					vm_page_deactivate(p);
+ 				}
+ 				vm_page_purged_busy++;
+@@ -1971,6 +1982,7 @@ restart_after_sleep:
+ 
+ 				p->vmp_free_when_done = TRUE;
+ 
++				vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 				if (!p->vmp_laundry) {
+ 					vm_page_queues_remove(p, TRUE);
+ 					/*
+@@ -1983,7 +1995,7 @@ restart_after_sleep:
+ 				/*
+ 				 * free the pages reclaimed so far
+ 				 */
+-				local_free_q = vm_object_reap_freelist(local_free_q,
++				local_free_q = vm_object_reap_freelist(object, local_free_q,
+ 				    disconnect_on_release, set_cache_attr_needed);
+ 
+ 				if (set_cache_attr_needed) {
+@@ -1998,7 +2010,7 @@ restart_after_sleep:
+ 		case REAP_REAP:
+ 			break;
+ 		}
+-		vm_page_free_prepare_queues(p);
++		vm_page_free_prepare_queues_reap(object, p, &reaped_active);
+ 		assert(p->vmp_pageq.next == 0 && p->vmp_pageq.prev == 0);
+ 		/*
+ 		 * Add this page to our list of reclaimed pages,
+@@ -2007,6 +2019,7 @@ restart_after_sleep:
+ 		p->vmp_snext = local_free_q;
+ 		local_free_q = p;
+ 	}
++	vm_page_free_prepare_queues_reap_flush(&reaped_active);
+ 	vm_page_unlock_queues();
+ 
+ 	/*
+@@ -2016,7 +2029,7 @@ restart_after_sleep:
+ 		pmap_flush(&pmap_flush_context_storage);
+ 	}
+ 
+-	vm_object_reap_freelist(local_free_q,
++	vm_object_reap_freelist(object, local_free_q,
+ 	    disconnect_on_release, set_cache_attr_needed);
+ 	if (set_cache_attr_needed) {
+ 		object->set_cache_attr = TRUE;
