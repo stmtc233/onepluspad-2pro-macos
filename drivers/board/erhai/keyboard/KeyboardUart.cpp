@@ -4,6 +4,7 @@
 // The SE0 clocks/pins follow gcc-sm8750.c and sm8750-erhai.dts in Linux
 // 658c139dd9f3f51acd019545febb65f7a7956be2. The serial engine belongs to the cover.
 #include "KeyboardUart.h"
+#include "PublishedValue.h"
 #include "KeyboardBoard.h"
 #include "../../../common/geni/GeniSerial.h"
 #include "GeniDma.h"
@@ -396,12 +397,23 @@ bool stop() {
     return true;
 }
 void publishDma(IOService *owner){
-    owner->setProperty("DmaRXCompletions",rxCompletions,32);
-    owner->setProperty("DmaRXFirstLength",firstRxLength,32);owner->setProperty("DmaRXLastLength",lastRxLength,32);
-    owner->setProperty("DmaRXStatusBits",rxDmaBits,32);owner->setProperty("DmaRXBadLengths",rxBadLength,32);
-    owner->setProperty("DmaRXParity",rxParity,32);owner->setProperty("DmaRXBreak",rxBreak,32);
-    owner->setProperty("DmaRXBusErrors",rxAhb,32);owner->setProperty("DmaTXBusErrors",txAhb,32);
-    if(ioFault)owner->setProperty("QupDmaPhase",ioFault);
+    struct State {
+        IOService *owner = nullptr;
+        erhaiwire::Published<unsigned> completions, firstLen, lastLen, dmaBits, badLen;
+        erhaiwire::Published<unsigned> parity, brk, rxBusErr, txBusErr;
+        erhaiwire::Published<const char *> fault;
+    };
+    static State pub;
+    if(pub.owner!=owner){pub={};pub.owner=owner;}
+    auto set=[&](const char *name,erhaiwire::Published<unsigned> &slot,unsigned v){
+        if(slot.update(v))owner->setProperty(name,v,32);
+    };
+    set("DmaRXCompletions",pub.completions,rxCompletions);
+    set("DmaRXFirstLength",pub.firstLen,firstRxLength);set("DmaRXLastLength",pub.lastLen,lastRxLength);
+    set("DmaRXStatusBits",pub.dmaBits,rxDmaBits);set("DmaRXBadLengths",pub.badLen,rxBadLength);
+    set("DmaRXParity",pub.parity,rxParity);set("DmaRXBreak",pub.brk,rxBreak);
+    set("DmaRXBusErrors",pub.rxBusErr,rxAhb);set("DmaTXBusErrors",pub.txBusErr,txAhb);
+    if(ioFault && pub.fault.update(ioFault))owner->setProperty("QupDmaPhase",ioFault);
     if(ioFault || rxAhb || txAhb || (receiver && !rxCompletions))erhaikbdma::publishFault(owner);
 }
 namespace {

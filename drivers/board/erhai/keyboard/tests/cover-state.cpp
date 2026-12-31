@@ -4,6 +4,7 @@
 // pogo_keyboard_mod_data_process and pogo_keyboard_set_touch_status.
 #include "../PogoProtocol.h"
 #include "../CoverAttach.h"
+#include "../PublishedValue.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -189,6 +190,30 @@ int main() {
     sense.failed();
     sense.reset(false);
     assert(sense.isIdle() && sense.idleCheck(true));
+
+    // Published<T> suppresses redundant IORegistry writes until the value changes or is reset.
+    erhaiwire::Published<uint64_t> pubCount;
+    assert(pubCount.update(0));
+    assert(!pubCount.update(0));
+    assert(pubCount.update(1));
+    assert(!pubCount.update(1));
+    pubCount.reset();
+    assert(pubCount.update(1));
+    erhaiwire::Published<int> pubState;
+    assert(pubState.update(-1));
+    assert(!pubState.update(-1));
+    assert(pubState.update(0));
+    assert(!pubState.update(0));
+    assert(pubState.update(1));
+    assert(pubState.update(-1));
+    struct Pair {
+        unsigned a, b;
+        bool operator==(const Pair &o) const { return a == o.a && b == o.b; }
+    };
+    erhaiwire::Published<Pair> pubPair;
+    assert(pubPair.update({1, 2}));
+    assert(!pubPair.update({1, 2}));
+    assert(pubPair.update({1, 3}));
 
     puts("cover state PASS");
 }

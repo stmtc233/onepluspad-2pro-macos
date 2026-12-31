@@ -6,6 +6,7 @@
 #include "KeyState.h"
 #include "BleReports.h"
 #include "CoverAttach.h"
+#include "PublishedValue.h"
 #include "TrackpadFeatures.h"
 #include "KeyboardBoard.h"
 #include <IOKit/IOLocks.h>
@@ -43,12 +44,19 @@ struct CapsTransfer {
     unsigned heartbeat;
     bool target,output;
     int previous;
+    bool operator==(const CapsTransfer &o) const {
+        return tx==o.tx && generation==o.generation && heartbeat==o.heartbeat &&
+               target==o.target && output==o.output && previous==o.previous;
+    }
 };
 struct CapsReceipt {
     unsigned tx;
     uint64_t generation;
     unsigned heartbeat;
     bool value;
+    bool operator==(const CapsReceipt &o) const {
+        return tx==o.tx && generation==o.generation && heartbeat==o.heartbeat && value==o.value;
+    }
 };
 struct Session {
     IOService *owner;
@@ -484,62 +492,120 @@ void syncAttachSim() {
     if (session.attach.consumeChange()) publishCoverAttached(session.attach.published);
 }
 void count(const char *name,uint64_t v){session.owner->setProperty(name,v,64);}
+struct PublishedCounts {
+    erhaiwire::Published<uint64_t> powerCycles,rxBytes,validFrames,crcErrors,txAttempts,txCompleted;
+    erhaiwire::Published<uint64_t> hostFrames,unmatchedHost,versionFrames,awakeFrames,generalFrames;
+    erhaiwire::Published<uint64_t> passthroughFrames,otherFrames,badTrailers,syncs,heartbeats;
+    erhaiwire::Published<uint64_t> controlTxFailures,controlEchoTimeouts,controlReplyTimeouts;
+    erhaiwire::Published<uint64_t> echoes,replies,keyPackets,touchHeaders,rxJunk;
+    erhaiwire::Published<unsigned> rxJunkTailCount;
+    erhaiwire::Published<int> touchpadState,touchpadAtSync;
+    erhaiwire::Published<uint64_t> touchpadChanges,touchpadReports,heartbeatLength;
+    erhaiwire::Published<bool> userDisabled;
+    erhaiwire::Published<uint64_t> touchCrcErrors,touchBadTail,touchOffline,touchRejected;
+    erhaiwire::Published<uint64_t> touchPauses,touchPausesBusy,earlyKeys,touchDelivered,touchFailures;
+    erhaiwire::Published<uint64_t> featureGets,featureSets,featureFailures;
+    erhaiwire::Published<uint64_t> touchPackets,reports,ledEchoes,ledFailures,failedReports;
+    erhaiwire::Published<uint64_t> uartIrqs,detectIrqs,hallIrqs,capsGen,capsReq;
+    erhaiwire::Published<CapsTransfer> capsSent,capsEcho;
+    erhaiwire::Published<CapsReceipt> capsFresh,capsChanged;
+    erhaiwire::Published<int> capsHeartbeatBit;
+    erhaiwire::Published<uint64_t> irqStatus,irqErrors,irqErrorReads,irqOverruns;
+};
+PublishedCounts publishedCounts;
 void counts() {
     erhaiuart::publishDma(session.owner);
-    count("CoverPowerCycles",session.powerCycles);count("RxBytes",session.rxBytes);count("ValidFrames",session.frames);count("CrcErrors",session.parser.crcErrors);
-    count("TXAttempts",session.txAttempts);count("TXCompleted",session.txCompleted);
-    count("HostAddressFrames",session.hostFrames);count("UnmatchedHostFrames",session.unmatchedHost);
-    count("RemoteVersionFrames",session.versionFrames);count("RemoteAwakeFrames",session.awakeFrames);
-    count("RemoteGeneralFrames",session.generalFrames);count("RemotePassthroughFrames",session.passthroughFrames);
-    count("RemoteOtherFrames",session.otherFrames);
-    count("BadTrailers",session.parser.badTail);count("SyncPackets",session.syncs);count("Heartbeats",session.heartbeats);
-    count("ControlTXFailures",session.controlTxFailures);count("ControlEchoTimeouts",session.controlEchoTimeouts);
-    count("ControlReplyTimeouts",session.controlReplyTimeouts);
-    count("CommandEchoes",session.echoes);count("CommandReplies",session.replies);count("KeyboardReports",session.keyPackets);
-    count("TouchpadHeaders",session.parser.touchHeaders);
-    count("RxJunkBytes",session.parser.junk);
-    if(session.parser.junk){
+    auto setCount=[&](const char *name,erhaiwire::Published<uint64_t> &slot,uint64_t v){
+        if(slot.update(v))count(name,v);
+    };
+    setCount("CoverPowerCycles",publishedCounts.powerCycles,session.powerCycles);
+    setCount("RxBytes",publishedCounts.rxBytes,session.rxBytes);
+    setCount("ValidFrames",publishedCounts.validFrames,session.frames);
+    setCount("CrcErrors",publishedCounts.crcErrors,session.parser.crcErrors);
+    setCount("TXAttempts",publishedCounts.txAttempts,session.txAttempts);
+    setCount("TXCompleted",publishedCounts.txCompleted,session.txCompleted);
+    setCount("HostAddressFrames",publishedCounts.hostFrames,session.hostFrames);
+    setCount("UnmatchedHostFrames",publishedCounts.unmatchedHost,session.unmatchedHost);
+    setCount("RemoteVersionFrames",publishedCounts.versionFrames,session.versionFrames);
+    setCount("RemoteAwakeFrames",publishedCounts.awakeFrames,session.awakeFrames);
+    setCount("RemoteGeneralFrames",publishedCounts.generalFrames,session.generalFrames);
+    setCount("RemotePassthroughFrames",publishedCounts.passthroughFrames,session.passthroughFrames);
+    setCount("RemoteOtherFrames",publishedCounts.otherFrames,session.otherFrames);
+    setCount("BadTrailers",publishedCounts.badTrailers,session.parser.badTail);
+    setCount("SyncPackets",publishedCounts.syncs,session.syncs);
+    setCount("Heartbeats",publishedCounts.heartbeats,session.heartbeats);
+    setCount("ControlTXFailures",publishedCounts.controlTxFailures,session.controlTxFailures);
+    setCount("ControlEchoTimeouts",publishedCounts.controlEchoTimeouts,session.controlEchoTimeouts);
+    setCount("ControlReplyTimeouts",publishedCounts.controlReplyTimeouts,session.controlReplyTimeouts);
+    setCount("CommandEchoes",publishedCounts.echoes,session.echoes);
+    setCount("CommandReplies",publishedCounts.replies,session.replies);
+    setCount("KeyboardReports",publishedCounts.keyPackets,session.keyPackets);
+    setCount("TouchpadHeaders",publishedCounts.touchHeaders,session.parser.touchHeaders);
+    setCount("RxJunkBytes",publishedCounts.rxJunk,session.parser.junk);
+    if(session.parser.junk && publishedCounts.rxJunkTailCount.update(session.parser.junk)){
         uint8_t tail[16];const unsigned kept=session.parser.junk<16?session.parser.junk:16;
         for(unsigned i=0;i<kept;++i)tail[i]=session.parser.junkTail[(session.parser.junk-kept+i)%16];
         session.owner->setProperty("RxJunkTail",tail,kept);
     }
-    auto state=[&](const char *name,int v){if(v>=0)count(name,unsigned(v));else session.owner->removeProperty(name);};
-    state("CoverTouchpadDisabled",session.touchpadState);state("CoverTouchpadDisabledAtSync",session.touchpadAtSync);
-    count("CoverTouchpadStateChanges",session.touchpadChanges);count("CoverTouchpadStatusReports",session.touchpadReports);
-    session.owner->setProperty("UserDisabledTouchpad",session.touchpadPolicy.userDisabled?kOSBooleanTrue:kOSBooleanFalse);
-    count("CoverHeartbeatLength",session.heartbeatLength);
-    count("TouchpadCrcErrors",session.parser.touchCrcErrors);count("TouchpadBadTrailers",session.parser.touchBadTail);
-    count("TouchpadOfflineFrames",session.touchOffline);count("TouchpadRejectedFrames",session.touchRejected);
-    count("TouchpadPauses",session.touchPauses);count("TouchpadPausesWorkerBusy",session.touchPausesBusy);
-    count("KeyPacketsBeforeStart",session.earlyKeys);
-    count("TouchpadDelivered",session.touchDelivered);count("TouchpadDeliveryFailures",session.touchFailures);
-    count("TouchpadFeatureGets",__atomic_load_n(&session.featureGets,__ATOMIC_RELAXED));
-    count("TouchpadFeatureSets",__atomic_load_n(&session.featureSets,__ATOMIC_RELAXED));
-    count("TouchpadFeatureFailures",__atomic_load_n(&session.featureFailures,__ATOMIC_RELAXED));
-    if(session.touchRejected)session.owner->setProperty("TouchpadLastRejectedPayload",session.rejectedTouch,session.rejectedTouchLength);
-    count("TouchpadReports",session.touchPackets);count("DeliveredHIDReports",session.reports);
-    count("CapsLedEchoes",session.ledEchoes);count("CapsLedFailures",session.ledFailures);
-    count("FailedHIDReports",session.failedReports);count("UARTInterrupts",erhaiuart::irqCount());
-    count("DetectInterrupts",erhaiuart::detectIrqCount());count("HallInterrupts",erhaiuart::hallIrqCount());
+    auto state=[&](const char *name,erhaiwire::Published<int> &slot,int v){
+        if(!slot.update(v))return;
+        if(v>=0)count(name,unsigned(v));else session.owner->removeProperty(name);
+    };
+    state("CoverTouchpadDisabled",publishedCounts.touchpadState,session.touchpadState);
+    state("CoverTouchpadDisabledAtSync",publishedCounts.touchpadAtSync,session.touchpadAtSync);
+    setCount("CoverTouchpadStateChanges",publishedCounts.touchpadChanges,session.touchpadChanges);
+    setCount("CoverTouchpadStatusReports",publishedCounts.touchpadReports,session.touchpadReports);
+    if(publishedCounts.userDisabled.update(session.touchpadPolicy.userDisabled))
+        session.owner->setProperty("UserDisabledTouchpad",session.touchpadPolicy.userDisabled?kOSBooleanTrue:kOSBooleanFalse);
+    setCount("CoverHeartbeatLength",publishedCounts.heartbeatLength,session.heartbeatLength);
+    setCount("TouchpadCrcErrors",publishedCounts.touchCrcErrors,session.parser.touchCrcErrors);
+    setCount("TouchpadBadTrailers",publishedCounts.touchBadTail,session.parser.touchBadTail);
+    setCount("TouchpadOfflineFrames",publishedCounts.touchOffline,session.touchOffline);
+    const bool rejectedChanged=publishedCounts.touchRejected.update(session.touchRejected);
+    if(rejectedChanged)count("TouchpadRejectedFrames",session.touchRejected);
+    setCount("TouchpadPauses",publishedCounts.touchPauses,session.touchPauses);
+    setCount("TouchpadPausesWorkerBusy",publishedCounts.touchPausesBusy,session.touchPausesBusy);
+    setCount("KeyPacketsBeforeStart",publishedCounts.earlyKeys,session.earlyKeys);
+    setCount("TouchpadDelivered",publishedCounts.touchDelivered,session.touchDelivered);
+    setCount("TouchpadDeliveryFailures",publishedCounts.touchFailures,session.touchFailures);
+    setCount("TouchpadFeatureGets",publishedCounts.featureGets,__atomic_load_n(&session.featureGets,__ATOMIC_RELAXED));
+    setCount("TouchpadFeatureSets",publishedCounts.featureSets,__atomic_load_n(&session.featureSets,__ATOMIC_RELAXED));
+    setCount("TouchpadFeatureFailures",publishedCounts.featureFailures,__atomic_load_n(&session.featureFailures,__ATOMIC_RELAXED));
+    if(rejectedChanged && session.touchRejected)
+        session.owner->setProperty("TouchpadLastRejectedPayload",session.rejectedTouch,session.rejectedTouchLength);
+    setCount("TouchpadReports",publishedCounts.touchPackets,session.touchPackets);
+    setCount("DeliveredHIDReports",publishedCounts.reports,session.reports);
+    setCount("CapsLedEchoes",publishedCounts.ledEchoes,session.ledEchoes);
+    setCount("CapsLedFailures",publishedCounts.ledFailures,session.ledFailures);
+    setCount("FailedHIDReports",publishedCounts.failedReports,session.failedReports);
+    setCount("UARTInterrupts",publishedCounts.uartIrqs,erhaiuart::irqCount());
+    setCount("DetectInterrupts",publishedCounts.detectIrqs,erhaiuart::detectIrqCount());
+    setCount("HallInterrupts",publishedCounts.hallIrqs,erhaiuart::hallIrqCount());
     const uint64_t request=capsRequest();
-    count("CapsRequestGeneration",request>>1);count("CapsRequested",request&1);
+    setCount("CapsRequestGeneration",publishedCounts.capsGen,request>>1);
+    setCount("CapsRequested",publishedCounts.capsReq,request&1);
     char caps[144];
-    auto publishTransfer=[&](const char *name,const CapsTransfer &c){
+    auto publishTransfer=[&](const char *name,erhaiwire::Published<CapsTransfer> &slot,const CapsTransfer &c){
+        if(!slot.update(c))return;
         snprintf(caps,sizeof(caps),"tx=%u gen=%llu target=%u source=%s prior-heartbeat=%u prior-bit=%d",
                  c.tx,(unsigned long long)c.generation,c.target,c.output?"HID":"heartbeat",c.heartbeat,c.previous);
         if(c.tx)session.owner->setProperty(name,caps);else session.owner->removeProperty(name);
     };
-    auto publishReceipt=[&](const char *name,const CapsReceipt &r){
+    auto publishReceipt=[&](const char *name,erhaiwire::Published<CapsReceipt> &slot,const CapsReceipt &r){
+        if(!slot.update(r))return;
         snprintf(caps,sizeof(caps),"tx=%u gen=%llu heartbeat=%u bit=%u",r.tx,(unsigned long long)r.generation,r.heartbeat,r.value);
         if(r.tx)session.owner->setProperty(name,caps);else session.owner->removeProperty(name);
     };
-    publishTransfer("CapsSent",session.sent);publishTransfer("CapsEcho",session.echoed);
-    publishReceipt("CapsHeartbeatAfterTX",session.fresh);publishReceipt("CapsHeartbeatChange",session.changed);
-    if(session.heartbeat)count("CapsHeartbeatBit",session.capsSeen);
-    else session.owner->removeProperty("CapsHeartbeatBit");
+    publishTransfer("CapsSent",publishedCounts.capsSent,session.sent);
+    publishTransfer("CapsEcho",publishedCounts.capsEcho,session.echoed);
+    publishReceipt("CapsHeartbeatAfterTX",publishedCounts.capsFresh,session.fresh);
+    publishReceipt("CapsHeartbeatChange",publishedCounts.capsChanged,session.changed);
+    state("CapsHeartbeatBit",publishedCounts.capsHeartbeatBit,session.heartbeat?int(session.capsSeen):-1);
     const auto irq=erhaiuart::rxIrqs();
-    count("RxIRQStatusBits",irq.statusBits);count("RxIRQErrorBits",irq.errorBits);
-    count("RxIRQErrorReads",irq.errorReads);count("RxFIFOOverrunReads",irq.overrunReads);
+    setCount("RxIRQStatusBits",publishedCounts.irqStatus,irq.statusBits);
+    setCount("RxIRQErrorBits",publishedCounts.irqErrors,irq.errorBits);
+    setCount("RxIRQErrorReads",publishedCounts.irqErrorReads,irq.errorReads);
+    setCount("RxFIFOOverrunReads",publishedCounts.irqOverruns,irq.overrunReads);
 }
 bool deliverKey(const uint8_t *data,unsigned length) {
     // Letting go of a key changes nothing on screen, but for a modifier: Cmd-Tab switches when Cmd comes up.
