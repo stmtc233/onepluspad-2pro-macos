@@ -2013,3 +2013,25 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "kernel-wimg-batch"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-batch-wimg-tlb-and-cache-maintenance.patch",
+  "tests/kernel/test_wimg_batch.c",
+]
+run = '''
+patch="$PWD/kernel/patches/xnu-12377.121.6/local/vm-batch-wimg-tlb-and-cache-maintenance.patch"
+grep -q 'PMAP_BATCH_WIMG_CHUNK_PAGES.*128U' "$patch"
+grep -q 'PMAP_BATCH_WIMG_CACHE_CHUNK_PAGES.*64U' "$patch"
+grep -q 'PMAP_BATCH_WIMG_FULL_TLBI_PAGES.*256U' "$patch"
+grep -q 'is_fictitious || !pa_valid(ptoa(pn))' "$patch"
+grep -q 'non_native_tlb_flush_needed' "$patch"
+grep -q 'pmap_pvh_has_non_native_mapping_locked' "$patch"
+grep -q 'disable_preemption();' "$patch"
+grep -q 'enable_preemption();' "$patch"
+! grep -q '^+++ b/osfmk/vm/vm_pageout.c' "$patch" || exit 1
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  tests/kernel/test_wimg_batch.c -o "$OUT/t"
+"$OUT/t"
+'''

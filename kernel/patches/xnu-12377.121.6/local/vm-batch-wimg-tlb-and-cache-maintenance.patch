@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Thu, 31 Dec 2026 11:57:44 +0800
+Subject: [PATCH] vm: batch WIMG TLB and PoC cache maintenance
+
+On 4 KiB non-coherent arm64 without PPL (__ARM_PTE_PHYSMAP__ == 0),
+IOSurface prepare and release hit three pmap bottlenecks:
+
+1. pmap_batch_set_cache_attributes() fell back to per-page
+   pmap_set_cache_attributes_internal() for non-UPL lists
+   (vm_object_reap_freelist, vm_object_change_wimg_mode). Stage managed
+   non-fictitious pages in 128-page stack chunks (matching V_O_R_MAX_BATCH)
+   and run them through the batched three-pass path.
+
+2. Pass 2 acquired pvh_lock and issued per-page TLBI even for large
+   batches whose mappings are all native EL1&0 page tables. Track
+   non_native_tlb_flush_needed in Pass 1 and issue one flush_mmu_tlb_async()
+   above 256 pages (matching ARM64_FULL_TLB_FLUSH_THRESHOLD) on both
+   __ARM_PTE_PHYSMAP__ and !__ARM_PTE_PHYSMAP__; keep pvh_tlb_flush_needed
+   coalescing on __ARM_PTE_PHYSMAP__ for <= 256 pages, and fall back to
+   per-page pvh walks when non-native pt_ops mappings are present.
+
+3. Pass 3 called pmap_sync_page_attributes_phys() -> flush_dcache() per
+   4 KiB page, issuing a dmb sy and dsb sy barrier per page. On non-Apple
+   non-coherent arm64 without cpu_cache_dispatch, batch dc civac in
+   64-page chunks with one dmb sy and one dsb sy per chunk under
+   disable_preemption()/enable_preemption().
+
+Keep zero-fill before vm_object_set_pmap_cache_attr() (do not touch
+vm_pageout.c): with __ARM_PTE_PHYSMAP__ == 0, zeroing after switching to
+VM_WIMG_WCOMB forces bzero_phys_internal() through per-page
+pmap_map_cpu_windows_copy()/pmap_unmap_cpu_windows_copy().
+---
+ osfmk/arm/pmap/pmap.c | 298 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 242 insertions(+), 56 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index fd1b5e3..198cc21 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -990,6 +990,8 @@ typedef struct {
+ 	    state : 8,                      /* The current state of the update machine */
+ 	    tlb_flush_pass_needed : 1,      /* Tracking whether the tlb flush pass is necessary */
+ 	    cache_flush_pass_needed : 1,    /* Tracking whether the cache flush pass is necessary */
++	    pvh_tlb_flush_needed : 1,       /* Tracking whether any changed page has pv_h mappings */
++	    non_native_tlb_flush_needed : 1,/* Tracking whether any changed page has non-native pt_ops mappings */
+ 	:0;
+ } batch_set_cache_attr_state_t;
+ 
+@@ -10928,6 +10930,98 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
+  * @param page_list List of pages to be updated.
+  * @param cacheattr The new cache attribute.
+  */
++/* Match vm_object.c V_O_R_MAX_BATCH (128 * sizeof(upl_page_info_t) = 1 KiB on stack). */
++#define PMAP_BATCH_WIMG_CHUNK_PAGES             128U
++/* Bound preemption-disabled dc civac runs to 256 KiB while cutting barriers 64x. */
++#define PMAP_BATCH_WIMG_CACHE_CHUNK_PAGES       64U
++/* Match XNU non-range ARM64_FULL_TLB_FLUSH_THRESHOLD in pmap.c. */
++#define PMAP_BATCH_WIMG_FULL_TLBI_PAGES         256U
++
++static void
++pmap_batch_set_cache_attributes_upl(
++	upl_page_info_array_t upl_info,
++	unsigned int upl_size,
++	unsigned int cacheattr)
++{
++	if (cacheattr & VM_WIMG_USE_DEFAULT) {
++		cacheattr = VM_WIMG_DEFAULT;
++	}
++
++	batch_set_cache_attr_state_t states;
++	states.page_index = 0;
++	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
++	states.tlb_flush_pass_needed = false;
++	states.cache_flush_pass_needed = false;
++	states.pvh_tlb_flush_needed = false;
++	states.non_native_tlb_flush_needed = false;
++
++	/* Verify we are being called from a preemptible context. */
++	pmap_verify_preemptible();
++
++	while (states.state != PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE) {
++#if XNU_MONITOR
++		states = pmap_batch_set_cache_attributes_ppl((volatile upl_page_info_t *) upl_info,
++		    states, upl_size, cacheattr);
++#else /* !XNU_MONITOR */
++		states = pmap_batch_set_cache_attributes_internal(upl_info,
++		    states, upl_size, cacheattr);
++#endif /* XNU_MONITOR */
++	}
++}
++
++MARK_AS_PMAP_TEXT static bool
++pmap_pvh_has_non_native_mapping_locked(unsigned int pai)
++{
++	pv_entry_t **pv_h = pai_to_pvh(pai);
++	pt_entry_t *pte_p = PT_ENTRY_NULL;
++	pv_entry_t *pve_p = PV_ENTRY_NULL;
++
++	pvh_assert_locked(pai);
++
++	if (pvh_test_type(pv_h, PVH_TYPE_PTEP)) {
++		pte_p = pvh_ptep(pv_h);
++	} else if (pvh_test_type(pv_h, PVH_TYPE_PVEP)) {
++		pve_p = pvh_pve_list(pv_h);
++	}
++
++	int pve_ptep_idx = 0;
++	while ((pve_p != PV_ENTRY_NULL) || (pte_p != PT_ENTRY_NULL)) {
++		if (pve_p != PV_ENTRY_NULL) {
++			pte_p = pve_get_ptep(pve_p, pve_ptep_idx);
++			if (pte_p == PT_ENTRY_NULL) {
++				goto skip_non_native_pte;
++			}
++		}
++#ifdef PVH_FLAG_IOMMU
++		if (pvh_ptep_is_iommu(pte_p)) {
++			goto skip_non_native_pte;
++		}
++#endif /* PVH_FLAG_IOMMU */
++		if (pmap_get_pt_ops(ptep_get_pmap(pte_p)) != &native_pt_ops) {
++			return true;
++		}
++skip_non_native_pte:
++		pte_p = PT_ENTRY_NULL;
++		if ((pve_p != PV_ENTRY_NULL) && (++pve_ptep_idx == PTE_PER_PVE)) {
++			pve_ptep_idx = 0;
++			pve_p = pve_next(pve_p);
++		}
++	}
++	return false;
++}
++
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__)
++MARK_AS_PMAP_TEXT static inline void
++pmap_flush_dcache_page_nobarrier(vm_offset_t va)
++{
++	const vm_offset_t end = va + PAGE_SIZE;
++
++	for (vm_offset_t cur = va; cur < end; cur += (1UL << MMU_CLINE)) {
++		__asm__ volatile ("dc civac, %0" :: "r" (cur) : "memory");
++	}
++}
++#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__) */
++
+ void
+ pmap_batch_set_cache_attributes(
+ 	const unified_page_list_t *page_list,
+@@ -10936,16 +11030,8 @@ pmap_batch_set_cache_attributes(
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_START, page_list, cacheattr, 0xCECC0DE0);
+ 
+ 	if (page_list->type != UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY) {
+-		/**
+-		 * For the UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY case, we process the UPL in batch below.
+-		 * In an ideal world we would just use these iterator functions within
+-		 * pmap_batch_set_cache_attributes_internal() for all cases, but since this is the PPL
+-		 * that means we'll need to take special care to handle pending preemption and
+-		 * if necessary return the iterator position out to this function and then re-enter
+-		 * pmap_batch_set_cache_attributes_internal() at the same iterator position in a
+-		 * secure manner.  Not impossible, but also not trivial, so unless someone asks for
+-		 * this perf improvement on the PPL I'm going to take the lazy approach here.
+-		 */
++		upl_page_info_t chunk[PMAP_BATCH_WIMG_CHUNK_PAGES];
++		unsigned int count = 0;
+ 		unified_page_list_iterator_t iter;
+ 
+ 		for (unified_page_list_iterator_init(page_list, &iter);
+@@ -10953,14 +11039,19 @@ pmap_batch_set_cache_attributes(
+ 		    unified_page_list_iterator_next(&iter)) {
+ 			bool is_fictitious = false;
+ 			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
+-			if (__probable(!is_fictitious)) {
+-#if XNU_MONITOR
+-				pmap_set_cache_attributes_ppl(pn, cacheattr);
+-#else /* !XNU_MONITOR */
+-				pmap_set_cache_attributes_internal(pn, cacheattr);
+-#endif /* XNU_MONITOR */
++			if (__improbable(is_fictitious || !pa_valid(ptoa(pn)))) {
++				continue;
+ 			}
++			chunk[count++] = (upl_page_info_t){ .phys_addr = pn };
++			if (count == PMAP_BATCH_WIMG_CHUNK_PAGES) {
++				pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
++				count = 0;
++			}
++		}
++		if (count > 0) {
++			pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
+ 		}
++		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
+ 		return;
+ 	}
+ 
+@@ -10968,24 +11059,7 @@ pmap_batch_set_cache_attributes(
+ 		return;
+ 	}
+ 
+-	batch_set_cache_attr_state_t states;
+-	states.page_index = 0;
+-	states.state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_UPDATE_PASS;
+-	states.tlb_flush_pass_needed = false;
+-	states.cache_flush_pass_needed = false;
+-
+-	/* Verify we are being called from a preemptible context. */
+-	pmap_verify_preemptible();
+-
+-	while (states.state != PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE) {
+-#if XNU_MONITOR
+-		states = pmap_batch_set_cache_attributes_ppl((volatile upl_page_info_t *) page_list->upl.upl_info,
+-		    states, page_list->upl.upl_size, cacheattr);
+-#else /* !XNU_MONITOR */
+-		states = pmap_batch_set_cache_attributes_internal(page_list->upl.upl_info,
+-		    states, page_list->upl.upl_size, cacheattr);
+-#endif /* XNU_MONITOR */
+-	}
++	pmap_batch_set_cache_attributes_upl(page_list->upl.upl_info, page_list->upl.upl_size, cacheattr);
+ 
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
+ }
+@@ -11105,6 +11179,8 @@ pmap_batch_set_cache_attributes_internal(
+ 	uint64_t state = states.state;
+ 	bool tlb_flush_pass_needed = !!(states.tlb_flush_pass_needed);
+ 	bool cache_flush_pass_needed = !!(states.cache_flush_pass_needed);
++	bool pvh_tlb_flush_needed = !!(states.pvh_tlb_flush_needed);
++	bool non_native_tlb_flush_needed = !!(states.non_native_tlb_flush_needed);
+ 
+ 	/* For verifying progress. */
+ 	__assert_only const uint64_t page_index_old = page_index;
+@@ -11154,6 +11230,13 @@ pmap_batch_set_cache_attributes_internal(
+ 			if (wimg_bits_new != wimg_bits_prev) {
+ 				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
++				if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL)) {
++					pvh_tlb_flush_needed = true;
++					if (!non_native_tlb_flush_needed &&
++					    pmap_pvh_has_non_native_mapping_locked(pai)) {
++						non_native_tlb_flush_needed = true;
++					}
++				}
+ 			}
+ 
+ 			if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new) ||
+@@ -11202,31 +11285,72 @@ pmap_batch_set_cache_attributes_internal(
+ 		 * the TLB for it.
+ 		 */
+ 		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE2, page_index);
+-		while (page_index < page_cnt) {
+-			const ppnum_t pn = user_page_list[page_index].phys_addr;
+-
+-			const pmap_paddr_t paddr = ptoa(pn);
+-			if (!pa_valid(paddr)) {
+-				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++		if (!non_native_tlb_flush_needed && page_cnt > PMAP_BATCH_WIMG_FULL_TLBI_PAGES) {
++			/* tlbi vmalle1is invalidates all EL1&0 kernel and user native ASIDs. */
++			flush_mmu_tlb_async();
++			page_index = page_cnt;
++		} else
++#if __ARM_PTE_PHYSMAP__
++		if (!pvh_tlb_flush_needed) {
++			while (page_index < page_cnt) {
++				const ppnum_t pn = user_page_list[page_index].phys_addr;
++				const pmap_paddr_t start_pa = ptoa(pn);
++				if (!pa_valid(start_pa)) {
++					panic("%s: page is not managed; addr: 0x%016llx", __func__, start_pa);
++				}
++				const vm_offset_t run_kva = phystokv(start_pa);
++				pmap_paddr_t run_end_pa = start_pa + PAGE_SIZE;
++				size_t run_len = PAGE_SIZE;
++				page_index++;
++				while (page_index < page_cnt) {
++					const ppnum_t next_pn = user_page_list[page_index].phys_addr;
++					const pmap_paddr_t next_pa = ptoa(next_pn);
++					if (!pa_valid(next_pa)) {
++						panic("%s: page is not managed; addr: 0x%016llx", __func__, next_pa);
++					}
++					if (next_pa != run_end_pa || phystokv(next_pa) != run_kva + run_len) {
++						break;
++					}
++					run_end_pa += PAGE_SIZE;
++					run_len += PAGE_SIZE;
++					page_index++;
++				}
++				flush_mmu_tlb_region_asid_async(run_kva, run_len, kernel_pmap, true, false);
++#if XNU_MONITOR
++				if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
++					goto pbscai_exit;
++				}
++#endif /* XNU_MONITOR */
+ 			}
++		} else
++#endif /* __ARM_PTE_PHYSMAP__ */
++		{
++			while (page_index < page_cnt) {
++				const ppnum_t pn = user_page_list[page_index].phys_addr;
+ 
+-			const unsigned int pai = pa_index(paddr);
++				const pmap_paddr_t paddr = ptoa(pn);
++				if (!pa_valid(paddr)) {
++					panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++				}
+ 
+-			pvh_lock(pai);
+-			pmap_flush_tlb_for_paddr_locked_async(paddr);
+-			pvh_unlock(pai);
++				const unsigned int pai = pa_index(paddr);
+ 
+-			page_index++;
++				pvh_lock(pai);
++				pmap_flush_tlb_for_paddr_locked_async(paddr);
++				pvh_unlock(pai);
++
++				page_index++;
+ 
+ #if XNU_MONITOR
+-			/**
+-			 * Check for AST_URGENT every page, as the pve list search in cache
+-			 * update can take non-constant time.
+-			 */
+-			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
+-				goto pbscai_exit;
+-			}
++				/**
++				 * Check for AST_URGENT every page, as the pve list search in cache
++				 * update can take non-constant time.
++				 */
++				if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
++					goto pbscai_exit;
++				}
+ #endif /* XNU_MONITOR */
++			}
+ 		}
+ 
+ #if HAS_FEAT_XS
+@@ -11276,7 +11400,6 @@ pmap_batch_set_cache_attributes_internal(
+ 		 * worry about enabling the ops here for AVP.
+ 		 */
+ 		enable_dc_mva_ops();
+-#endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 
+ 		while (page_index < page_cnt) {
+ 			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
+@@ -11294,19 +11417,80 @@ pmap_batch_set_cache_attributes_internal(
+ 
+ #if XNU_MONITOR
+ 			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
+-#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 				disable_dc_mva_ops();
+-#endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 				goto pbscai_exit;
+ 			}
+ #endif /* XNU_MONITOR */
+ 		}
+ 
+-#if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
+ 		disable_dc_mva_ops();
+ #if !XNU_MONITOR
+ 		enable_preemption();
+ #endif /* !XNU_MONITOR */
++#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__)
++		while (page_index < page_cnt) {
++			if (__improbable(getCpuDatap()->cpu_cache_dispatch != NULL)) {
++				const ppnum_t pn = user_page_list[page_index].phys_addr;
++				const pmap_paddr_t paddr = ptoa(pn);
++				if (!pa_valid(paddr)) {
++					panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++				}
++				pmap_sync_page_attributes_phys(pn);
++				page_index++;
++			} else {
++				unsigned int chunk_end = (unsigned int)page_index + PMAP_BATCH_WIMG_CACHE_CHUNK_PAGES;
++				if (chunk_end > page_cnt) {
++					chunk_end = page_cnt;
++				}
++#if !XNU_MONITOR
++				disable_preemption();
++#endif /* !XNU_MONITOR */
++				assert(get_preemption_level() > 0);
++				__asm__ volatile ("dmb sy" ::: "memory");
++				while (page_index < chunk_end) {
++					const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
++					if (!pa_valid(paddr)) {
++#if !XNU_MONITOR
++						enable_preemption();
++#endif /* !XNU_MONITOR */
++						panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++					}
++					pmap_flush_dcache_page_nobarrier(phystokv(paddr));
++					page_index++;
++				}
++				__builtin_arm_dsb(DSB_SY);
++#if !XNU_MONITOR
++				enable_preemption();
++#endif /* !XNU_MONITOR */
++			}
++#if XNU_MONITOR
++			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
++				goto pbscai_exit;
++			}
++#endif /* XNU_MONITOR */
++		}
++#else
++		while (page_index < page_cnt) {
++			const ppnum_t pn = user_page_list[page_index].phys_addr;
++			const pmap_paddr_t paddr = ptoa(pn);
++
++			if (!pa_valid(paddr)) {
++				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++			}
++
++			pmap_sync_page_attributes_phys(pn);
++			if ((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT) {
++				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			}
++
++			page_index++;
++
++#if XNU_MONITOR
++			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
++				goto pbscai_exit;
++			}
++#endif /* XNU_MONITOR */
++		}
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
+ 
+ 		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
+@@ -11327,6 +11511,8 @@ pbscai_exit:
+ 	states_new.state = state;
+ 	states_new.tlb_flush_pass_needed = tlb_flush_pass_needed ? 1 : 0;
+ 	states_new.cache_flush_pass_needed = cache_flush_pass_needed ? 1 : 0;
++	states_new.pvh_tlb_flush_needed = pvh_tlb_flush_needed ? 1 : 0;
++	states_new.non_native_tlb_flush_needed = non_native_tlb_flush_needed ? 1 : 0;
+ 	return states_new;
+ }
+ 
