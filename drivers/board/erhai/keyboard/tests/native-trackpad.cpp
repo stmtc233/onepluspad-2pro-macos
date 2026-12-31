@@ -311,23 +311,95 @@ static void clockAndHeartbeat() {
     }));
     assert(timestamps.size() == 2 && timestamps[0] == 42 && timestamps[1] == 43);
 
-    // Linux oneplus-pogo-keyboard.c heartbeat rule: never release routine pauses without tp_rx_err;
-    // after a UART error, release stuck contacts once touchpad packets stop for >= 250 ms.
-    Trackpad pad{};
-    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 5000));  // nothing occupied
-    auto &active = pad.delivered;
-    active.slots[0] = {500, 500, 3};
-    active.slots[1] = {700, 500, 3};
-    active.slots[2] = {900, 500, 3};
-    assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 5000));  // clean UART: keep long drag alive
-    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 1000));   // 0 ms since last touch
-    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 1249));   // 249 ms since last touch
-    assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));    // 250 ms + tp_rx_err: release
-    assert(!pad.shouldReleaseOnHeartbeat(true, 2000, 1500));   // clock behind lastTouchMs: no release
-    active = {};
-    active.buttons = 1;
-    assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 5000));  // clean click held: keep alive
-    assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));    // stuck click after error: release
+    // Linux oneplus-pogo-keyboard.c heartbeat rule: never release routine pauses without rxErr;
+    // after receive corruption, release stuck contacts once touchpad packets stop for >= 250 ms.
+    {
+        Trackpad pad{};
+        pad.onRxError();  // idle error must not arm recovery for a later touch
+        assert(!pad.rxErr && !pad.shouldReleaseOnHeartbeat(1000, 5000));
+        pad.delivered.slots[0] = {500, 500, 3};
+        pad.delivered.slots[1] = {700, 500, 3};
+        pad.delivered.slots[2] = {900, 500, 3};
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 5000));  // clean UART: keep long drag alive
+        pad.onRxError();
+        assert(pad.rxErr);
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 1000));  // 0 ms since last touch
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 1249));  // 249 ms since last touch
+        assert(pad.shouldReleaseOnHeartbeat(1000, 1250));   // 250 ms + rxErr: release
+        assert(!pad.shouldReleaseOnHeartbeat(2000, 1500));  // clock behind lastTouchMs: no release
+        pad.delivered = {};
+        pad.delivered.buttons = 1;
+        assert(pad.shouldReleaseOnHeartbeat(1000, 1250));   // stuck click after error: release
+        pad.rxErr = false;
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 5000));  // clean click held: keep alive
+    }
+    // Multi-finger lost lift: a valid move/lift of another finger must not clear rxErr while id0 remains held.
+    {
+        Trackpad pad{};
+        auto send = [](const Contacts &, const Contacts &) { return true; };
+        pad.raw.slots[0] = {400, 400, 3};
+        pad.raw.slots[1] = {600, 400, 3};
+        pad.publish(pad.raw, send);
+        pad.onRxError();                                    // id0 lift frame dropped
+        pad.raw.slots[1].x = 620;
+        pad.onTouchPacket();                                // id1 moves cleanly
+        assert(pad.rxErr);
+        pad.raw.slots[1].flags = 0;                         // id1 lifts; id0 still stuck
+        pad.publish(pad.raw, send);
+        pad.onTouchPacket();
+        assert(pad.rxErr && pad.occupied());
+        assert(pad.shouldReleaseOnHeartbeat(1000, 1250));
+        pad.release(send);
+        assert(!pad.occupied() && !pad.rxErr);
+    }
+    // Clean full lift clears rxErr so the next gesture starts cleanly.
+    {
+        Trackpad pad{};
+        auto send = [](const Contacts &, const Contacts &) { return true; };
+        pad.raw.slots[0] = {400, 400, 3};
+        pad.publish(pad.raw, send);
+        pad.onRxError();
+        pad.raw.slots[0].flags = 0;
+        pad.publish(pad.raw, send);
+        pad.onTouchPacket();
+        assert(!pad.occupied() && !pad.rxErr);
+        pad.raw.slots[0] = {500, 500, 3};
+        pad.publish(pad.raw, send);
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 5000));
+    }
+    // Failed final HID lift recovers on heartbeat even with clean UART, and failed release preserves state.
+    {
+        Trackpad pad{};
+        bool allowSend = true;
+        auto send = [&](const Contacts &, const Contacts &) { return allowSend; };
+        pad.raw.slots[0] = {400, 400, 3};
+        pad.publish(pad.raw, send);
+        allowSend = false;
+        pad.raw.slots[0].flags = 0;                         // raw now empty, HID lift fails
+        pad.publish(pad.raw, send);
+        assert(pad.resync && !pad.raw.occupied() && pad.delivered.occupied() && !pad.rxErr);
+        assert(pad.shouldReleaseOnHeartbeat(1000, 1000));
+        pad.release(send);                                  // still failing: keep resync and delivered
+        assert(pad.resync && pad.delivered.occupied());
+        allowSend = true;
+        pad.release(send);
+        assert(!pad.resync && !pad.delivered.occupied() && !pad.rxErr);
+    }
+    // Failed release after UART error keeps rxErr until a later release succeeds.
+    {
+        Trackpad pad{};
+        bool allowSend = true;
+        auto send = [&](const Contacts &, const Contacts &) { return allowSend; };
+        pad.raw.slots[0] = {400, 400, 3};
+        pad.publish(pad.raw, send);
+        pad.onRxError();
+        allowSend = false;
+        pad.release(send);
+        assert(pad.resync && pad.delivered.occupied() && pad.rxErr);
+        allowSend = true;
+        pad.release(send);
+        assert(!pad.resync && !pad.occupied() && !pad.rxErr);
+    }
 }
 
 static void palmRejection() {
@@ -397,10 +469,11 @@ static void palmRejection() {
         c.slots[0].flags = 2;
         pad.publish(c, send);
         assert(pad.palmBlocked && !pad.delivered.occupied());
-        assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 1500));
-        assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));
+        assert(!pad.shouldReleaseOnHeartbeat(1000, 1500));
+        pad.onRxError();
+        assert(pad.shouldReleaseOnHeartbeat(1000, 1250));
         pad.release(send);
-        assert(!pad.palmBlocked && !pad.delivered.occupied() && !c.occupied());
+        assert(!pad.palmBlocked && !pad.delivered.occupied() && !c.occupied() && !pad.rxErr);
         c.slots[1] = {500, 500, 3};
         pad.publish(c, send);
         assert(pad.delivered.slots[1].down());

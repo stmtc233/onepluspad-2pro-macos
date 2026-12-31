@@ -71,7 +71,7 @@ IOSimpleLock *irqLock;
 RxIrqObservation observedRxIrqs;
 IOService *transportOwner;
 uint8_t received[erhaikbdma::rxSize];
-unsigned rxAvailable,rxAt,lastRxLength,rxCompletions,rxBadLength,rxParity,rxBreak,rxAhb,txAhb;
+unsigned rxAvailable,rxAt,lastRxLength,rxCompletions,rxBadLength,rxDropped,rxParity,rxBreak,rxAhb,txAhb;
 unsigned firstRxLength,rxDmaBits,txDmaBits,txMainBits;
 bool rxSubmitted,txSubmitted,halted;
 const char *ioFault;
@@ -169,6 +169,7 @@ unsigned irqCount(){return __atomic_load_n(&serialInterrupts,__ATOMIC_RELAXED);}
 unsigned detectIrqCount(){return __atomic_load_n(&detectInterrupts,__ATOMIC_RELAXED);}
 unsigned hallIrqCount(){return __atomic_load_n(&hallInterrupts,__ATOMIC_RELAXED);}
 RxIrqObservation rxIrqs(){return observedRxIrqs;}
+unsigned rxDrops(){return rxDropped;}
 void wait(unsigned observed,unsigned timeoutMs) {
     waits.count(sm8750irq::waitFor(wakeWord,observed,timeoutMs)?sm8750irq::Woke::kick:sm8750irq::Woke::timeout);
     sm8750irq::WakeStats::Window w;
@@ -399,6 +400,7 @@ void publishDma(IOService *owner){
     owner->setProperty("DmaRXCompletions",rxCompletions,32);
     owner->setProperty("DmaRXFirstLength",firstRxLength,32);owner->setProperty("DmaRXLastLength",lastRxLength,32);
     owner->setProperty("DmaRXStatusBits",rxDmaBits,32);owner->setProperty("DmaRXBadLengths",rxBadLength,32);
+    owner->setProperty("DmaRXDrops",rxDropped,32);
     owner->setProperty("DmaRXParity",rxParity,32);owner->setProperty("DmaRXBreak",rxBreak,32);
     owner->setProperty("DmaRXBusErrors",rxAhb,32);owner->setProperty("DmaTXBusErrors",txAhb,32);
     if(ioFault)owner->setProperty("QupDmaPhase",ioFault);
@@ -428,8 +430,14 @@ void receiveCompletion(){
         lastRxLength=se.get(kDmaRxLenIn);
         if(!rxCompletions)firstRxLength=lastRxLength;
         ++rxCompletions;rxSubmitted=false;
-        if(!lastRxLength || lastRxLength>erhaikbdma::rxSize)++rxBadLength;
-        else if(!bad){erhaikbdma::fetchRx(received,lastRxLength);rxAt=0;rxAvailable=lastRxLength;}
+        if(!lastRxLength || lastRxLength>erhaikbdma::rxSize){
+            ++rxBadLength;
+            if(lastRxLength>erhaikbdma::rxSize)++rxDropped;
+        } else if(!bad){
+            erhaikbdma::fetchRx(received,lastRxLength);rxAt=0;rxAvailable=lastRxLength;
+        } else {
+            ++rxDropped;
+        }
         if(se.get(kGeniStatus)&kSCmdActive){
             erhaikbdma::armRx();
             submitDma(se,false,erhaikbdma::rxBus,erhaikbdma::rxSize);rxSubmitted=true;
