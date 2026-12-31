@@ -42,6 +42,8 @@ extern "C" uint64_t gPhysBase, gPhysSize;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
 extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 extern "C" unsigned pmap_cache_attributes(ppnum_t pn);
+extern "C" int sm8750_cpuidle_boot_period_hold(uint32_t period_us);
+extern "C" void sm8750_cpuidle_boot_period_release(int handle);
 
 #if SM8750_DPU_IOSURFACE_CACHE_MODE
 class IOSurface;
@@ -263,6 +265,7 @@ class KernelHw {
   }
   uint64_t lastVsyncAbs() const { return __atomic_load_n(&vsync.timeAbs, __ATOMIC_ACQUIRE); }
   uint64_t lastVsyncSeq() const { return __atomic_load_n(&vsync.seq, __ATOMIC_ACQUIRE); }
+  void syncVsyncHold();
   void attachIrq()
   {
     const uint32_t id = sm8750irq::intid(flip::kSpiMdss);
@@ -501,6 +504,32 @@ IOService *gOwner;
 
 void storeRaw(uint64_t pa, uint32_t v) { wr32(gBlock.mdss + uintptr_t(pa - kMdss), v); }
 
+int gVsyncPeriodHandle = -1;
+uint32_t gVsyncPeriodUs = 0;
+
+template <class Engine>
+uint32_t enginePeriodUs(const Engine &engine)
+{
+  const bool ready = engine.state == flip::State::ready;
+  const bool enabled = engine.vblank.enabled;
+  return flip::outputPeriodUs(ready, enabled, (ready && enabled) ? engine.refresh() : 0u);
+}
+
+// Under gIntrLock: reconcile the boot-cluster periodic IRQ hold with the shortest active output vsync period.
+void syncVsyncPeriodHold()
+{
+  const uint32_t panel = enginePeriodUs(gFlipper);
+#if SM8750_DPU_EXTERNAL
+  const uint32_t external = enginePeriodUs(gExternal);
+#else
+  const uint32_t external = 0u;
+#endif
+  flip::reconcileVsyncPeriod(flip::minActivePeriodUs(panel, external), gVsyncPeriodHandle, gVsyncPeriodUs,
+                             sm8750_cpuidle_boot_period_hold, sm8750_cpuidle_boot_period_release);
+}
+
+void KernelHw::syncVsyncHold() { syncVsyncPeriodHold(); }
+
 // An output's vsync interrupt on or off from the handler and the callers of vsyncFunction, both under gIntrLock.
 template <class Output, class Engine>
 void storeVsync(Engine &engine, bool on)
@@ -534,7 +563,10 @@ void deliver(Engine &engine, KernelHw &hw, uint32_t bits, uint64_t at)
     const uint64_t seq = hw.vsync.seq + 1;
     hw.vsync.seq = seq;
     hw.vsync.timeAbs = at;
-    if (engine.frameStarted()) storeVsync<Output>(engine, false);
+    if (engine.frameStarted()) {
+      storeVsync<Output>(engine, false);
+      syncVsyncPeriodHold();
+    }
     Sm8750DpuVsyncCallback cb = hw.vsync.callback;
     if (cb) cb(hw.vsync.context, at, seq);
     if (lock) IOSimpleLockUnlock(lock);
@@ -657,15 +689,23 @@ unsigned gModeAsked;   // under gLock; the panel's is gFlipper.mode, another one
 // Under gLock, the panel awake.
 const char *takeMode()
 {
-  return timing::take(gFlipper.mode, gModeAsked, [](const Mode &from, const Mode &to) {
+  unsigned next = gFlipper.mode;
+  const char *why = timing::take(next, gModeAsked, [](const Mode &from, const Mode &to) {
     TimingIo io;
     gFlipper.hold();
-    const char *why = timing::change(io, unsigned(gFlipper.path.ctl), from, to);
-    if (!why) gOwner->setProperty("sm8750-dpu-refresh-mhz", to.hz * 1000ull, 64);
+    const char *err = timing::change(io, unsigned(gFlipper.path.ctl), from, to);
+    if (!err) gOwner->setProperty("sm8750-dpu-refresh-mhz", to.hz * 1000ull, 64);
     gFlipper.vsyncOff();
-    note("panel: %u Hz -> %u Hz: %s", from.hz, to.hz, why ? why : "done");
-    return why;
+    note("panel: %u Hz -> %u Hz: %s", from.hz, to.hz, err ? err : "done");
+    return err;
   });
+  if (!why && next != gFlipper.mode) {
+    gHw.withIntrLock([&] {
+      gFlipper.mode = next;
+      syncVsyncPeriodHold();
+    });
+  }
+  return why;
 }
 }  // namespace
 
@@ -690,8 +730,8 @@ void flipPanelBegin()
     if (!__atomic_exchange_n(&gPanelPaused, true, __ATOMIC_ACQ_REL) && gBlock.mdss && gFlipper.state == flip::State::ready) gFlipper.hold();
     gHw.withIntrLock([] {
       const bool off = gFlipper.vblank.disable();
-      if (!gBlock.mdss || gFlipper.state != flip::State::ready) return;
-      if (off) storeVsync<flip::PanelOutput>(gFlipper, false);
+      if (gBlock.mdss && gFlipper.state == flip::State::ready && off) storeVsync<flip::PanelOutput>(gFlipper, false);
+      syncVsyncPeriodHold();
     });
     IOLockUnlock(lock);
   }
@@ -895,6 +935,7 @@ static IOReturn vsyncRequest(Engine &engine, KernelHw &hw, Serving serving, Sm87
     if (!engine.vblank.flipBusy && engine.vblank.enabled && gBlock.mdss && engine.state == flip::State::ready) {
       engine.vblank.enabled = false;
       storeVsync<Output>(engine, false);
+      syncVsyncPeriodHold();
       engine.still(true);
     }
   };
@@ -911,6 +952,7 @@ static IOReturn vsyncRequest(Engine &engine, KernelHw &hw, Serving serving, Sm87
         const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffFrames;
         engine.vblankKeepFrames = frames;
         if (live && engine.vblank.activity(frames)) {
+          syncVsyncPeriodHold();
           storeVsync<Output>(engine, true);
           engine.still(false);
         }
@@ -968,7 +1010,10 @@ IOReturn steadyFunction(bool on)
   gHw.withIntrLock([&] {
     gFlipper.steady = on;
     if (!irqLive || !panelServing()) return;
-    if (gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
+    if (gFlipper.expect()) {
+      syncVsyncPeriodHold();
+      storeVsync<flip::PanelOutput>(gFlipper, true);
+    }
   });
   return kIOReturnSuccess;
 }
@@ -978,7 +1023,10 @@ extern "C" void sm8750_display_input(void)
   if (!ensureIntrLock()) return;
   const bool irqLive = gHw.irqLive();
   gHw.withIntrLock([&] {
-    if (irqLive && panelServing() && gFlipper.expect()) storeVsync<flip::PanelOutput>(gFlipper, true);
+    if (irqLive && panelServing() && gFlipper.expect()) {
+      syncVsyncPeriodHold();
+      storeVsync<flip::PanelOutput>(gFlipper, true);
+    }
   });
 }
 

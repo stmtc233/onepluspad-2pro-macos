@@ -256,6 +256,7 @@ struct HostHw {
   uint32_t gen = 0, armed = 0, sticky = 0;
   uint64_t vsyncAbs = 0, vsyncSeq = 0;
   std::function<bool()> onVsyncIrq;
+  std::function<void()> onSyncVsyncHold;
   std::vector<std::string> notes;
   bool verbose = false, allocFails = false;
   FakeSurface testBuf{0x900000000ull, 2400ull * 13568};
@@ -308,6 +309,7 @@ struct HostHw {
           vsyncAbs = now * 24;   // 24 MHz mach absolute ticks in host model
           if (onVsyncIrq && onVsyncIrq()) {
             wr(kMdp + kTopIntrEn, dpu.rd(kMdp + kTopIntrEn) & ~kVsyncIntf1);
+            syncVsyncHold();
           }
         }
       } else {
@@ -324,6 +326,10 @@ struct HostHw {
   void delayUs(uint32_t us) { advance(us); }
   void sleepMs(uint32_t ms) { advance(uint64_t(ms) * 1000); }
   void vsyncArm() { armed = gen; }
+  void syncVsyncHold()
+  {
+    if (onSyncVsyncHold) onSyncVsyncHold();
+  }
   bool waitVsync(uint32_t us)
   {
     if (!irqLive()) {

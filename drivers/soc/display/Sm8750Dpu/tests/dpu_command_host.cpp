@@ -377,6 +377,7 @@ struct HostHw {
   void irqDelivered() {}
   uint32_t takeIrqBits() { return std::exchange(sticky, 0u); }
   void vsyncArm() { armed = gen; }
+  void syncVsyncHold() {}
   bool waitVsync(uint32_t us)
   {
     if (!irqLive()) {

@@ -135,7 +135,7 @@ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index 7a1b3e6..a134df3 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
-@@ -1 +1,575 @@
+@@ -1 +1,643 @@
 +/*
 + * Copyright (c) 2026 the UniXNU-piano authors. Modifications to XNU under the Apple Public Source License 2.0.
 + *
@@ -254,6 +254,7 @@ index 7a1b3e6..a134df3 100644
 +	uint64_t denied[SM8750_IDLE_LEVELS];
 +	uint8_t  disabled[SM8750_IDLE_LEVELS];
 +	int64_t  last_error;
++	bool     outside_boot_cluster;
 +	bool     ready;
 +	/* the last idle entry and exit (counter ticks) and the PSCI answer, for sm8750_stuck_dump on another CPU */
 +	volatile uint64_t crumb_in, crumb_out;
@@ -279,6 +280,9 @@ index 7a1b3e6..a134df3 100644
 +#define SM8750_LATENCY_SLOTS     8
 +static uint32_t sm8750_latency_slot[SM8750_LATENCY_SLOTS];
 +static _Atomic uint32_t sm8750_latency_us = UINT32_MAX;
++/* Boot-cluster periodic IRQ holds (sm8750_cpuidle_boot_period_hold): the shortest period, in us. */
++static uint32_t sm8750_period_slot[SM8750_PERIOD_SLOTS];
++static _Atomic uint32_t sm8750_boot_period_us = UINT32_MAX;
 +static SIMPLE_LOCK_DECLARE(sm8750_latency_lock, 0);
 +
 +/* What PSCI and Gunyah said at boot. */
@@ -410,6 +414,9 @@ index 7a1b3e6..a134df3 100644
 +			pc->cluster_mask |= 1u << t->cpus[i].cpu_id;
 +		}
 +	}
++	const int boot = ml_get_boot_cpu_number();
++	const uint32_t boot_mask = (boot >= 0 && boot < MAX_CPUS) ? (1u << boot) : 0u;
++	pc->outside_boot_cluster = sm8750_pm_outside_boot(pc->cluster_mask, boot_mask);
 +	pc->ready = true;
 +}
 +
@@ -433,9 +440,13 @@ index 7a1b3e6..a134df3 100644
 +static int
 +sm8750_idle_pick(struct sm8750_idle_cpu *pc, int cpu, int max, uint64_t now, uint64_t until, uint32_t *param)
 +{
++	const uint32_t boot_period = os_atomic_load(&sm8750_boot_period_us, acquire);
 +	struct sm8750_pm_pick p = {
 +		.table = pc->table, .residency = pc->residency_abs, .disabled = pc->disabled, .max = max, .now = now, .until = until,
-+		.latency_us = os_atomic_load(&sm8750_latency_us, relaxed), .cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
++		.latency_us = os_atomic_load(&sm8750_latency_us, relaxed),
++		.period_us = pc->outside_boot_cluster ? UINT32_MAX : boot_period,
++		.system_period_us = boot_period,
++		.cluster_mask = pc->cluster_mask, .all_mask = sm8750_all_mask,
 +	};
 +	if (sm8750_pm_pick_cpu(&p) == 0) {
 +		return 0;
@@ -550,6 +561,44 @@ index 7a1b3e6..a134df3 100644
 +	ml_set_interrupts_enabled(istate);
 +}
 +
++int
++sm8750_cpuidle_boot_period_hold(uint32_t period_us)
++{
++	if (period_us == 0) {
++		return -1;
++	}
++	int handle = -1;
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
++	for (int i = 0; i < SM8750_PERIOD_SLOTS; i++) {
++		if (sm8750_period_slot[i] == 0) {
++			sm8750_period_slot[i] = period_us;
++			handle = i;
++			break;
++		}
++	}
++	if (handle >= 0) {
++		os_atomic_store(&sm8750_boot_period_us, sm8750_pm_min_period(sm8750_period_slot), release);
++	}
++	simple_unlock(&sm8750_latency_lock);
++	ml_set_interrupts_enabled(istate);
++	return handle;
++}
++
++void
++sm8750_cpuidle_boot_period_release(int handle)
++{
++	if (handle < 0 || handle >= SM8750_PERIOD_SLOTS) {
++		return;
++	}
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
++	sm8750_period_slot[handle] = 0;
++	os_atomic_store(&sm8750_boot_period_us, sm8750_pm_min_period(sm8750_period_slot), release);
++	simple_unlock(&sm8750_latency_lock);
++	ml_set_interrupts_enabled(istate);
++}
++
 +/* ---- the report ---- */
 +
 +static size_t
@@ -582,10 +631,18 @@ index 7a1b3e6..a134df3 100644
 +size_t
 +sm8750_cpuidle_format(char *buf, size_t len)
 +{
-+	size_t n = (size_t)snprintf(buf, len, "level %d of %d, %s mode, latency limit %u us; psci version %#llx, CPU_SUSPEND "
-+	    "features %lld\n", os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
-+	    "platform-coordinated", os_atomic_load(&sm8750_latency_us, relaxed),
-+	    sm8750_psci_version, sm8750_psci_suspend_features);
++	const uint32_t boot_period = os_atomic_load(&sm8750_boot_period_us, acquire);
++	size_t n = 0;
++	sm8750_append_fmt(&n, len, snprintf(buf, len, "level %d of %d, %s mode, latency limit %u us",
++	    os_atomic_load(&sm8750_cpuidle_cur, relaxed), sm8750_cpuidle_max, sm8750_osi ? "OS-initiated" :
++	    "platform-coordinated", os_atomic_load(&sm8750_latency_us, relaxed)));
++	if (boot_period != UINT32_MAX && n + 1 < len) {
++		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, ", boot irq period %u us", boot_period));
++	}
++	if (n + 1 < len) {
++		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, "; psci version %#llx, CPU_SUSPEND features %lld\n",
++		    sm8750_psci_version, sm8750_psci_suspend_features));
++	}
 +	unsigned max = (unsigned)ml_get_max_cpu_number();
 +	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
 +		n += sm8750_cpuidle_line(buf + n, len - n, cpu);
@@ -700,6 +757,17 @@ index 7a1b3e6..a134df3 100644
 +}
 +
 +int
++sm8750_cpuidle_boot_period_hold(uint32_t period_us __unused)
++{
++	return -1;
++}
++
++void
++sm8750_cpuidle_boot_period_release(int handle __unused)
++{
++}
++
++int
 +sm8750_cpuidle_latency_hold(uint32_t max_exit_us __unused)
 +{
 +	return -1;
@@ -715,7 +783,7 @@ diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
 index c1805b9..f763f78 100644
 --- a/osfmk/arm64/sm8750_pm.h
 +++ b/osfmk/arm64/sm8750_pm.h
-@@ -1,3 +1,36 @@
+@@ -1,3 +1,41 @@
 +/*
 + * CPU idle through PSCI CPU_SUSPEND (sm8750-cpuidle), and system sleep as suspend-to-idle (sm8750-sleep), native on
 + * SM8750 (EL1 under Gunyah). The watchdog's owner and the boot guard are in
@@ -742,6 +810,11 @@ index c1805b9..f763f78 100644
 +size_t sm8750_cpuidle_format(char *buf, size_t len);
 +int sm8750_cpuidle_level(void);
 +int sm8750_cpuidle_set_level(int level);
++/* Active periodic IRQ on the boot CPU's cluster (e.g. MDSS SPI 83 via armcpu_spi_attach): prevents the boot
++ * cluster (and system-wide ss3) from entering states whose min-residency exceeds PERIOD_US, while leaving other
++ * clusters unconstrained. Returns a handle or -1 if full. Thread or interrupt context. */
++int sm8750_cpuidle_boot_period_hold(uint32_t period_us);
++void sm8750_cpuidle_boot_period_release(int handle);
 +/*
 + * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered. Returns a handle for the release, -1 when the 8 slots are
 + * taken. Thread or interrupt context; cheap. Native kexts link it by name (the KC builder resolves kernel symbols).
@@ -752,7 +825,7 @@ index c1805b9..f763f78 100644
  /*
   * The Gunyah watchdog's one owner (machine_routines.c). WHO is a SM8750_WDT_* of sm8750_guard_policy.h; the first holder
   * enables it (bite 32 s after the last ping), the last one out disables it. hold returns whether it is enabled; ping is a
-@@ -35,3 +68,6 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+@@ -35,3 +73,6 @@ void erhai_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
  size_t erhai_panic_record_format(char *buf, size_t len);
  size_t erhai_panic_area_format(char *buf, size_t len);
  const char *erhai_panic_console(uint32_t *len);
@@ -764,7 +837,7 @@ new file mode 100644
 index 0000000..d1fcf77
 --- /dev/null
 +++ b/osfmk/arm64/sm8750_pm_policy.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,130 @@
 +/*
 + * The decisions of osfmk/arm64/sm8750_pm.c that touch no hardware, as plain inline C so that they are host-tested.
 + * No kernel headers.
@@ -776,6 +849,7 @@ index 0000000..d1fcf77
 +#include <stdint.h>
 +
 +#define SM8750_PM_LEVELS         4   /* 0 WFI, 1 ret (CPU), 2 cl5 (cluster), 3 ss3 (CPU subsystem) */
++#define SM8750_PERIOD_SLOTS      8   /* matches SM8750_LATENCY_SLOTS */
 +
 +struct sm8750_pm_state {
 +	const char *name;
@@ -805,6 +879,8 @@ index 0000000..d1fcf77
 +	int      max;                   /* the deepest level allowed: 3 only with the LLCC island reserved */
 +	uint64_t now, until;            /* now, and this CPU's next deadline */
 +	uint32_t latency_us;            /* the tightest exit-latency hold (UINT32_MAX: none) */
++	uint32_t period_us;             /* shortest active periodic IRQ period on this CPU's cluster (UINT32_MAX: none or outside boot) */
++	uint32_t system_period_us;      /* shortest active periodic IRQ period across all clusters (UINT32_MAX: none) */
 +	uint32_t idle;                  /* the CPUs in a PSCI state, this one included */
 +	uint32_t cluster_mask, all_mask;
 +	uint64_t cluster_until, all_until;   /* the earliest deadline of the cluster's CPUs, of all CPUs (when they are all idle) */
@@ -829,12 +905,32 @@ index 0000000..d1fcf77
 +	return until > now && until - now >= residency;
 +}
 +
++/* Shortest non-zero periodic IRQ period across SM8750_PERIOD_SLOTS, or UINT32_MAX when empty. */
++static inline uint32_t
++sm8750_pm_min_period(const uint32_t *slots)
++{
++	uint32_t min = UINT32_MAX;
++	for (int i = 0; i < SM8750_PERIOD_SLOTS; i++) {
++		if (slots[i] != 0 && slots[i] < min) {
++			min = slots[i];
++		}
++	}
++	return min;
++}
++
++/* True when CLUSTER_MASK is outside the boot CPU's cluster (BOOT_MASK != 0 and disjoint). */
++static inline bool
++sm8750_pm_outside_boot(uint32_t cluster_mask, uint32_t boot_mask)
++{
++	return boot_mask != 0 && (cluster_mask & boot_mask) == 0;
++}
++
 +/* Whether the CPU state (level 1) is worth entering: 1, else 0 (WFI). */
 +static inline int
 +sm8750_pm_pick_cpu(const struct sm8750_pm_pick *p)
 +{
 +	return p->max >= 1 && !p->disabled[1] && sm8750_pm_fits(p->now, p->until, p->residency[1]) &&
-+	       p->table[1].exit_us <= p->latency_us ? 1 : 0;
++	       p->table[1].exit_us <= p->latency_us && p->table[1].residency_us <= p->period_us ? 1 : 0;
 +}
 +
 +/* With the CPU state chosen: the deepest domain level (1..3) and its param, as Linux's OSI domain idle sends it (the domain's
@@ -844,12 +940,13 @@ index 0000000..d1fcf77
 +{
 +	*param = p->table[1].param;
 +	if (p->max < 2 || (p->idle & p->cluster_mask) != p->cluster_mask || p->disabled[2] || p->table[2].exit_us > p->latency_us ||
-+	    !sm8750_pm_fits(p->now, p->cluster_until, p->residency[2])) {
++	    p->table[2].residency_us > p->period_us || !sm8750_pm_fits(p->now, p->cluster_until, p->residency[2])) {
 +		return 1;
 +	}
 +	*param = p->table[2].param;
 +	if (p->max < 3 || (p->idle & p->all_mask) != p->all_mask || p->disabled[3] ||
-+	    p->table[3].exit_us > p->latency_us || !sm8750_pm_fits(p->now, p->all_until, p->residency[3])) {
++	    p->table[3].exit_us > p->latency_us || p->table[3].residency_us > p->system_period_us ||
++	    !sm8750_pm_fits(p->now, p->all_until, p->residency[3])) {
 +		return 2;
 +	}
 +	*param = p->table[3].param;

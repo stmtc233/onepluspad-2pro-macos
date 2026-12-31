@@ -486,7 +486,13 @@ static void testVsync()
     return p.ext.vsyncSeq - since;
   };
   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
-  CHECK(p.out.stop());
+  unsigned stopSyncs = 0;
+  p.ext.onSyncVsyncHold = [&] {
+    CHECK((p.dpu.en & ExternalOutput::kVsync) == 0 && p.out.state == State::off && !p.out.vblank.enabled);
+    ++stopSyncs;
+  };
+  CHECK(p.out.stop() && stopSyncs == 1);
+  p.ext.onSyncVsyncHold = {};
   activity();   // one that came late
   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
   p.ext.next = p.hw.now + p.ext.period;   // a frame has just started: one wait lasts to the next one

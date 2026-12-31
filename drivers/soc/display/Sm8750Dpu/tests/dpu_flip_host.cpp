@@ -1203,6 +1203,137 @@ static void testVblankOffDelay()
   CHECK(frames == kSm8750DpuVsyncOffFrames && r.dpu.regs[avr1] == 1 && r.dpu.regs[avr2] == 1);
 }
 
+// Boot-cluster periodic IRQ hold helpers and hardware IRQ lifetime ordering (hold before INTR_EN set, release after clear).
+static void testVsyncPeriodHold()
+{
+  static_assert(outputPeriodUs(false, true, 120) == 0);
+  static_assert(outputPeriodUs(true, false, 120) == 0);
+  static_assert(outputPeriodUs(true, true, 0) == 0);
+  static_assert(outputPeriodUs(true, true, 120) == 8333);
+  static_assert(outputPeriodUs(true, true, 144) == 6944);
+  static_assert(outputPeriodUs(true, true, 90) == 11111);
+  static_assert(outputPeriodUs(true, true, 60) == 16666);
+
+  static_assert(minActivePeriodUs(0, 0) == 0);
+  static_assert(minActivePeriodUs(8333, 0) == 8333);
+  static_assert(minActivePeriodUs(0, 16666) == 16666);
+  static_assert(minActivePeriodUs(8333, 16666) == 8333);
+  static_assert(minActivePeriodUs(8333, 6944) == 6944);
+
+  // State machine: 120 -> 144 -> 90 -> 0, plus no-op on unchanged demand.
+  struct Event {
+    bool hold;
+    uint32_t value;
+  };
+  std::vector<Event> events;
+  int handle = -1;
+  uint32_t heldUs = 0;
+  int nextHandle = 3;
+  bool failHold = false;
+  const auto hold = [&](uint32_t us) {
+    events.push_back({true, us});
+    return failHold ? -1 : nextHandle++;
+  };
+  const auto release = [&](int h) { events.push_back({false, uint32_t(h)}); };
+
+  reconcileVsyncPeriod(0, handle, heldUs, hold, release);
+  CHECK(events.empty() && handle == -1 && heldUs == 0);
+
+  reconcileVsyncPeriod(outputPeriodUs(true, true, 120), handle, heldUs, hold, release);
+  CHECK(handle == 3 && heldUs == 8333 && events.size() == 1 && events[0].hold && events[0].value == 8333);
+
+  reconcileVsyncPeriod(outputPeriodUs(true, true, 120), handle, heldUs, hold, release);
+  CHECK(events.size() == 1);
+
+  reconcileVsyncPeriod(outputPeriodUs(true, true, 144), handle, heldUs, hold, release);
+  CHECK(handle == 4 && heldUs == 6944 && events.size() == 3);
+  CHECK(events[1].hold && events[1].value == 6944 && !events[2].hold && events[2].value == 3);   // acquire before release
+
+  reconcileVsyncPeriod(outputPeriodUs(true, true, 90), handle, heldUs, hold, release);
+  CHECK(handle == 5 && heldUs == 11111 && events.size() == 5);
+  CHECK(events[3].hold && events[3].value == 11111 && !events[4].hold && events[4].value == 4);   // acquire before release
+
+  reconcileVsyncPeriod(0, handle, heldUs, hold, release);
+  CHECK(handle == -1 && heldUs == 0 && events.size() == 6 && !events[5].hold && events[5].value == 5);
+
+  // Concurrent panel (120 Hz) + external (60 Hz -> 144 Hz -> off): shortest wins, stopping one keeps the other.
+  events.clear();
+  reconcileVsyncPeriod(minActivePeriodUs(outputPeriodUs(true, true, 120), outputPeriodUs(true, true, 60)), handle, heldUs, hold,
+                       release);
+  CHECK(heldUs == 8333);
+  reconcileVsyncPeriod(minActivePeriodUs(outputPeriodUs(true, true, 120), outputPeriodUs(true, true, 144)), handle, heldUs, hold,
+                       release);
+  CHECK(heldUs == 6944);
+  reconcileVsyncPeriod(minActivePeriodUs(outputPeriodUs(true, false, 120), outputPeriodUs(true, true, 144)), handle, heldUs, hold,
+                       release);
+  CHECK(heldUs == 6944);
+  reconcileVsyncPeriod(minActivePeriodUs(outputPeriodUs(true, true, 120), outputPeriodUs(false, true, 144)), handle, heldUs, hold,
+                       release);
+  CHECK(heldUs == 8333);
+  reconcileVsyncPeriod(minActivePeriodUs(outputPeriodUs(true, false, 120), outputPeriodUs(false, true, 144)), handle, heldUs, hold,
+                       release);
+  CHECK(heldUs == 0 && handle == -1);
+
+  // Slot exhaustion: initial failure leaves heldUs 0 and retries cleanly; failure during replacement keeps the old hold.
+  events.clear();
+  failHold = true;
+  reconcileVsyncPeriod(8333, handle, heldUs, hold, release);
+  CHECK(handle == -1 && heldUs == 0 && events.size() == 1 && events[0].hold && events[0].value == 8333);
+  failHold = false;
+  reconcileVsyncPeriod(8333, handle, heldUs, hold, release);
+  const int keptHandle = handle;
+  CHECK(keptHandle >= 0 && heldUs == 8333 && events.size() == 2 && events[1].hold && events[1].value == 8333);
+  failHold = true;
+  reconcileVsyncPeriod(6944, handle, heldUs, hold, release);
+  CHECK(handle == keptHandle && heldUs == 8333 && events.size() == 3 && events[2].hold && events[2].value == 6944);
+  failHold = false;
+  reconcileVsyncPeriod(0, handle, heldUs, hold, release);
+  CHECK(handle == -1 && heldUs == 0 && events.size() == 4 && !events[3].hold && events[3].value == uint32_t(keptHandle));
+
+  // Hardware IRQ ordering: hold is acquired BEFORE kVsyncIntf1 is set in INTR_EN, and released AFTER it is cleared.
+  Rig r;
+  CHECK(r.ready());
+  int hwHandle = -1;
+  uint32_t hwHeldUs = 0;
+  unsigned holds = 0, releases = 0;
+  r.hw.onVsyncIrq = [&] { return r.f.frameStarted(); };
+  r.hw.onSyncVsyncHold = [&] {
+    const uint32_t demand = minActivePeriodUs(
+        outputPeriodUs(r.f.state == State::ready, r.f.vblank.enabled, r.f.state == State::ready && r.f.vblank.enabled ? r.f.refresh() : 0u),
+        0u);
+    reconcileVsyncPeriod(
+        demand, hwHandle, hwHeldUs,
+        [&](uint32_t us) {
+          CHECK(us == outputPeriodUs(true, true, r.f.refresh()));
+          CHECK((r.dpu.en & kVsyncIntf1) == 0);   // must hold BEFORE enabling HW vsync IRQ
+          ++holds;
+          return 1;
+        },
+        [&](int) {
+          CHECK((r.dpu.en & kVsyncIntf1) == 0);   // must release AFTER masking HW vsync IRQ
+          ++releases;
+        });
+  };
+
+  r.f.vblankKeepFrames = 0;
+  r.f.vsyncOn();
+  CHECK((r.dpu.en & kVsyncIntf1) != 0 && hwHandle == 1 && hwHeldUs == outputPeriodUs(true, true, r.f.refresh()));
+  CHECK(holds == 1 && releases == 0);
+  r.f.vsyncOff();
+  CHECK((r.dpu.en & kVsyncIntf1) == 0 && hwHandle == -1 && hwHeldUs == 0);
+  CHECK(holds == 1 && releases == 1);
+
+  r.f.vblankKeepFrames = 2;
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568);
+  Sm8750DpuFlipRequest q = req(&a);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  CHECK((r.dpu.en & kVsyncIntf1) != 0 && hwHandle == 1 && hwHeldUs == outputPeriodUs(true, true, r.f.refresh()));
+  CHECK(holds == 2 && releases == 1);
+  r.hw.advance(3 * 8333);
+  CHECK((r.dpu.en & kVsyncIntf1) == 0 && hwHandle == -1 && hwHeldUs == 0);
+  CHECK(holds == 2 && releases == 2);
+}
+
 // No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.
 static void testCompressedOddCursor()
 {
@@ -1508,6 +1639,7 @@ int main(int argc, char **argv)
   testBoxed();
   testCompressedOddCursor();
   testVblankOffDelay();
+  testVsyncPeriodHold();
   testCursorPlane();
   testCursorOnlyMoves();
   if (failures) {

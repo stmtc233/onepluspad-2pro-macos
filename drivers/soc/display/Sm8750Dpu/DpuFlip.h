@@ -11,6 +11,7 @@
 //   uint64_t nowUs(); void delayUs(uint32_t); void sleepMs(uint32_t)
 //   void withIntrLock(fn), withTlbLock(fn)         TOP's enables with the interrupt handler, the bank's TLB with the other output
 //   void vsyncArm(); bool waitVsync(uint32_t us)   the vsync wake-up (true: the interrupt woke it; polled: false after ~1 ms)
+//   void syncVsyncHold()                           reconcile the boot-cluster periodic IRQ hold (called under withIntrLock)
 //   void attachIrq()                                the MDSS SPI's handler (serviceIrq), once, after setup() found the line low
 //   bool irqLive(); void irqMiss(); void irqDelivered(); uint32_t takeIrqBits()   the SPI's state, the status bits its handler cleared
 //   void clean(const void *p, size_t n)            the CPU caches over [p, p + n) to the point of coherency (the tables)
@@ -339,6 +340,39 @@ struct VblankGate {
   }
 };
 
+// Active periodic vsync demand in microseconds (0 when inactive). Shared by DpuFlip.cpp and host tests so the
+// boot-cluster cpuidle period hold tracks the shortest active vsync period without duplicating PM DT constants.
+constexpr uint32_t outputPeriodUs(bool ready, bool enabled, uint32_t hz)
+{
+  return (ready && enabled && hz) ? (1000000u / hz) : 0u;
+}
+constexpr uint32_t minActivePeriodUs(uint32_t a, uint32_t b)
+{
+  if (!a) return b;
+  if (!b) return a;
+  return a < b ? a : b;
+}
+// Portable state reconciler: acquires the replacement hold BEFORE releasing the previous one so an active output
+// never exposes an unconstrained UINT32_MAX gap across refresh-rate transitions.
+template <class HoldFn, class ReleaseFn>
+void reconcileVsyncPeriod(uint32_t periodUs, int &handle, uint32_t &heldUs, HoldFn &&hold, ReleaseFn &&release)
+{
+  if (periodUs == heldUs && (periodUs == 0 || handle >= 0)) return;
+  if (periodUs == 0) {
+    if (handle >= 0) {
+      release(handle);
+      handle = -1;
+      heldUs = 0;
+    }
+    return;
+  }
+  const int next = hold(periodUs);
+  if (next < 0) return;   // keep the previous hold rather than dropping to unconstrained
+  if (handle >= 0) release(handle);
+  handle = next;
+  heldUs = periodUs;
+}
+
 struct Stats {
   uint64_t flips = 0, reshows = 0, toBoot = 0, maps = 0, evictions = 0, cleans = 0;
   uint64_t compressedFlips = 0, decodeErrors = 0;
@@ -452,6 +486,7 @@ class Flipper {
     hw.vsyncArm();   // first: an interrupt right after the enable already counts
     hw.withIntrLock([&] {
       if (vblank.beginFlip(vblankKeepFrames > kSendFrames ? vblankKeepFrames : kSendFrames)) {
+        hw.syncVsyncHold();
         irqClear(Out::kVsync);
         intrEn |= Out::kVsync;
         irqEnable(intrEn);
@@ -467,6 +502,7 @@ class Flipper {
         irqEnable(intrEn);
         irqClear(Out::kVsync);
         hw.barrier();
+        hw.syncVsyncHold();
         still(true);
       }
     });
@@ -1449,9 +1485,14 @@ class Flipper {
     requires(!Out::kPanel)
   {
     if (state != State::ready) return true;
-    state = State::off;
-    hw.withIntrLock([&] { vblank.disable(); });
-    writeEn(0);
+    hw.withIntrLock([&] {
+      intrEn = 0;
+      irqEnable(0);
+      hw.barrier();
+      state = State::off;
+      vblank.disable();
+      hw.syncVsyncHold();
+    });
     const bool ok = output::disconnect(hw, layout, cfg.latchMs);
     irqClear(Out::kVsync | Out::kUnderrun);
     slots.shown = slots.pending = cursorSlots.shown = cursorSlots.pending = -1;
