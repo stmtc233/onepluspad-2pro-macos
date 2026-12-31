@@ -47,7 +47,8 @@
 #define VM_WIMG_USE_DEFAULT 0x80U
 
 #define VMP_FREE_BATCH_SIZE 64U
-#define PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 8U
+#define PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 16U
+#define PMAP_BATCH_RECYCLE_PREEMPT_CHUNK     64U
 #define MAX_PAGES 512U
 #define NUM_BUCKETS 64U
 #define BUCKETS_PER_LOCK 4U
@@ -98,6 +99,24 @@ static int g_ppattr_atomic_clears;
 static int g_pvh_lock_calls;
 static int g_panics;
 static int g_prefetch_count;
+static int g_preempt_level;
+static int g_expected_fb_preempt;
+static int g_outer_preempt_level;
+static int g_disable_preempt_calls;
+static int g_enable_preempt_calls;
+
+static void disable_preemption(void)
+{
+    g_preempt_level++;
+    g_disable_preempt_calls++;
+}
+
+static void enable_preemption(void)
+{
+    assert(g_preempt_level > 0);
+    g_preempt_level--;
+    g_enable_preempt_calls++;
+}
 
 static void sim_panic(void)
 {
@@ -136,6 +155,7 @@ static bool pvh_test_type_locked(unsigned int pai, uint64_t type)
 static void pvh_lock(unsigned int pai)
 {
     assert(!g_pvh_locked[pai]);
+    g_preempt_level++; /* hw_lock_bit() disables preemption while held */
     g_pvh_locked[pai] = true;
     g_pvh_lock_calls++;
 }
@@ -144,6 +164,8 @@ static void pvh_unlock(unsigned int pai)
 {
     assert(g_pvh_locked[pai]);
     g_pvh_locked[pai] = false;
+    assert(g_preempt_level > 0);
+    g_preempt_level--;
 }
 
 static void ppattr_clear_bits_locked(unsigned int pai, pp_attr_t bits)
@@ -157,6 +179,7 @@ static void ppattr_clear_bits_locked(unsigned int pai, pp_attr_t bits)
 
 static void pmap_set_cache_attributes_sim(ppnum_t pn, unsigned int cacheattr)
 {
+    assert(g_preempt_level == g_expected_fb_preempt);
     g_set_cache_calls++;
     if (cacheattr & VM_WIMG_USE_DEFAULT) {
         cacheattr = VM_WIMG_DEFAULT;
@@ -170,6 +193,7 @@ static void pmap_set_cache_attributes_sim(ppnum_t pn, unsigned int cacheattr)
 
 static void pmap_recycle_page_sim(ppnum_t pn)
 {
+    assert(g_preempt_level == g_expected_fb_preempt);
     g_recycle_calls++;
     if (!pa_valid(ptoa(pn)) || !pvh_test_type_unlocked(pai_to_pvh(pa_index(ptoa(pn))), PVH_TYPE_NULL)) {
         sim_panic();
@@ -178,6 +202,7 @@ static void pmap_recycle_page_sim(ppnum_t pn)
 
 static void pmap_clear_noencrypt_sim(ppnum_t pn)
 {
+    assert(g_preempt_level == g_expected_fb_preempt);
     g_clear_noencrypt_calls++;
     pmap_paddr_t pa = ptoa(pn);
     if (!pa_valid(pa)) {
@@ -188,58 +213,86 @@ static void pmap_clear_noencrypt_sim(ppnum_t pn)
 
 static void pmap_batch_recycle_unmapped_pages_sim(const ppnum_t *pns, unsigned int count, bool reset_wimg, bool dev_debug)
 {
-    for (unsigned int i = 0; i < count; i++) {
-        if (i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE < count) {
-            const pmap_paddr_t pf_pa = ptoa(pns[i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE]);
-            if (__probable(pa_valid(pf_pa))) {
-                const unsigned int pf_pai = pa_index(pf_pa);
-                __builtin_prefetch(pai_to_pvh(pf_pai), 0, 0);
-                __builtin_prefetch((const void *)(uintptr_t)&g_pp_attr_table[pf_pai], 1, 0);
-                g_prefetch_count++;
+    const int entry_preempt = g_preempt_level;
+    g_outer_preempt_level = entry_preempt;
+    for (unsigned int start = 0; start < count; ) {
+        const unsigned int rem = count - start;
+        const unsigned int chunk = rem > PMAP_BATCH_RECYCLE_PREEMPT_CHUNK ?
+            PMAP_BATCH_RECYCLE_PREEMPT_CHUNK : rem;
+        const unsigned int end = start + chunk;
+        disable_preemption();
+        g_outer_preempt_level++;
+        for (unsigned int i = start; i < end; i++) {
+            assert(g_preempt_level == entry_preempt + 1);
+            if (end - i > PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE) {
+                const pmap_paddr_t pf_pa = ptoa(pns[i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE]);
+                if (__probable(pa_valid(pf_pa))) {
+                    const unsigned int pf_pai = pa_index(pf_pa);
+                    __builtin_prefetch(pai_to_pvh(pf_pai), 1, 0);
+                    __builtin_prefetch((const void *)(uintptr_t)&g_pp_attr_table[pf_pai], 1, 0);
+                    g_prefetch_count++;
+                }
             }
-        }
 
-        const ppnum_t pn = pns[i];
-        const pmap_paddr_t pa = ptoa(pn);
-        if (__improbable(!pa_valid(pa))) {
-            pmap_recycle_page_sim(pn);
-            continue;
-        }
-
-        const unsigned int pai = pa_index(pa);
-        pvh_lock(pai);
-        if (__improbable(!pvh_test_type_locked(pai, PVH_TYPE_NULL))) {
-            pvh_unlock(pai);
-            if (reset_wimg) {
-                pmap_set_cache_attributes_sim(pn, 0);
-            }
-            pmap_recycle_page_sim(pn);
-            pmap_clear_noencrypt_sim(pn);
-            continue;
-        }
-
-        const pp_attr_t attr = g_pp_attr_table[pai];
-        pp_attr_t clear_mask = 0;
-        if (reset_wimg) {
-            const unsigned int wimg_prev = (attr & PP_ATTR_WIMG_MASK) ?
-                (attr & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
-            if (__improbable(pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT))) {
-                pvh_unlock(pai);
-                pmap_set_cache_attributes_sim(pn, 0);
+            const ppnum_t pn = pns[i];
+            const pmap_paddr_t pa = ptoa(pn);
+            if (__improbable(!pa_valid(pa))) {
+                enable_preemption();
+                g_outer_preempt_level--;
                 pmap_recycle_page_sim(pn);
-                pmap_clear_noencrypt_sim(pn);
+                disable_preemption();
+                g_outer_preempt_level++;
                 continue;
             }
-            clear_mask |= PP_ATTR_WIMG_MASK;
+
+            const unsigned int pai = pa_index(pa);
+            pvh_lock(pai);
+            assert(g_preempt_level == entry_preempt + 2);
+            if (__improbable(!pvh_test_type_locked(pai, PVH_TYPE_NULL))) {
+                pvh_unlock(pai);
+                enable_preemption();
+                g_outer_preempt_level--;
+                if (reset_wimg) {
+                    pmap_set_cache_attributes_sim(pn, 0);
+                }
+                pmap_recycle_page_sim(pn);
+                pmap_clear_noencrypt_sim(pn);
+                disable_preemption();
+                g_outer_preempt_level++;
+                continue;
+            }
+
+            const pp_attr_t attr = g_pp_attr_table[pai];
+            pp_attr_t clear_mask = 0;
+            if (reset_wimg) {
+                const unsigned int wimg_prev = (attr & PP_ATTR_WIMG_MASK) ?
+                    (attr & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
+                if (__improbable(pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT))) {
+                    pvh_unlock(pai);
+                    enable_preemption();
+                    g_outer_preempt_level--;
+                    pmap_set_cache_attributes_sim(pn, 0);
+                    pmap_recycle_page_sim(pn);
+                    pmap_clear_noencrypt_sim(pn);
+                    disable_preemption();
+                    g_outer_preempt_level++;
+                    continue;
+                }
+                clear_mask |= PP_ATTR_WIMG_MASK;
+            }
+            if (dev_debug) {
+                clear_mask |= PP_ATTR_NOENCRYPT;
+            }
+            if ((attr & clear_mask) != 0) {
+                ppattr_clear_bits_locked(pai, clear_mask);
+            }
+            pvh_unlock(pai);
         }
-        if (dev_debug) {
-            clear_mask |= PP_ATTR_NOENCRYPT;
-        }
-        if ((attr & clear_mask) != 0) {
-            ppattr_clear_bits_locked(pai, clear_mask);
-        }
-        pvh_unlock(pai);
+        enable_preemption();
+        g_outer_preempt_level--;
+        start = end;
     }
+    assert(g_preempt_level == entry_preempt && g_outer_preempt_level == entry_preempt);
 }
 
 /* ---- Queue/purgeable & prepend/pop free-list model ---- */
@@ -590,24 +643,29 @@ static void reset_pmap(void)
     g_pvh_lock_calls = 0;
     g_panics = 0;
     g_prefetch_count = 0;
+    g_preempt_level = 0;
+    g_expected_fb_preempt = 0;
+    g_disable_preempt_calls = 0;
+    g_enable_preempt_calls = 0;
 }
 
 static void test_pmap_batch_recycle(void)
 {
-    /* 1. Fused WCOMB + NOENCRYPT clear under pvh_lock, preserving unrelated bits */
+    /* 1. Fused WCOMB + NOENCRYPT clear under pvh_lock, 16-ahead write prefetch, 1 disable/enable chunk */
     reset_pmap();
-    ppnum_t pns[12];
-    for (unsigned int i = 0; i < 12; i++) {
+    ppnum_t pns[24];
+    for (unsigned int i = 0; i < 24; i++) {
         pns[i] = i + 1;
         g_pv_head_table[pns[i]] = PVH_TYPE_NULL | PVH_FLAG_CPU;
         g_pp_attr_table[pns[i]] = VM_WIMG_WCOMB | PP_ATTR_NOENCRYPT | PP_ATTR_UNRELATED;
     }
-    pmap_batch_recycle_unmapped_pages_sim(pns, 12, true, true);
-    assert(g_pvh_lock_calls == 12);
-    assert(g_ppattr_atomic_clears == 12);
+    pmap_batch_recycle_unmapped_pages_sim(pns, 24, true, true);
+    assert(g_pvh_lock_calls == 24);
+    assert(g_ppattr_atomic_clears == 24);
     assert(g_set_cache_calls == 0 && g_recycle_calls == 0 && g_clear_noencrypt_calls == 0);
-    assert(g_prefetch_count == 4);
-    for (unsigned int i = 0; i < 12; i++) {
+    assert(g_prefetch_count == 8);
+    assert(g_disable_preempt_calls == 1 && g_enable_preempt_calls == 1 && g_preempt_level == 0);
+    for (unsigned int i = 0; i < 24; i++) {
         assert(!g_pvh_locked[pns[i]]);
         assert(g_pp_attr_table[pns[i]] == PP_ATTR_UNRELATED);
     }
@@ -630,6 +688,7 @@ static void test_pmap_batch_recycle(void)
         assert(0 && "expected terminal panic on mapped page");
     }
     assert(!g_pvh_locked[7]);
+    assert(g_preempt_level == 0);
     assert(g_set_cache_calls == 1 && g_recycle_calls == 1 && g_panics == 1);
     assert(g_clear_noencrypt_calls == 0);
 
@@ -640,6 +699,7 @@ static void test_pmap_batch_recycle(void)
     one[0] = 10;
     pmap_batch_recycle_unmapped_pages_sim(one, 1, true, true);
     assert(!g_pvh_locked[10]);
+    assert(g_preempt_level == 0);
     assert(g_set_cache_calls == 1 && g_recycle_calls == 1 && g_panics == 0 && g_clear_noencrypt_calls == 1);
     assert(g_pp_attr_table[10] == PP_ATTR_UNRELATED);
 
@@ -653,7 +713,7 @@ static void test_pmap_batch_recycle(void)
         pmap_batch_recycle_unmapped_pages_sim(one, 1, true, true);
         assert(0 && "expected terminal panic on invalid PA");
     }
-    assert(g_recycle_calls == 1 && g_panics == 1 && g_clear_noencrypt_calls == 0);
+    assert(g_preempt_level == 0 && g_recycle_calls == 1 && g_panics == 1 && g_clear_noencrypt_calls == 0);
 
     /* 6. reset_wimg=false preserves WIMG bits while clearing NOENCRYPT */
     reset_pmap();
@@ -672,6 +732,51 @@ static void test_pmap_batch_recycle(void)
     pmap_batch_recycle_unmapped_pages_sim(one, 1, false, false);
     assert(g_ppattr_atomic_clears == 0);
     assert(g_pp_attr_table[13] == (VM_WIMG_WCOMB | PP_ATTR_NOENCRYPT));
+
+    /* 8. Multi-chunk prefetch counts & WTHRU fallbacks at chunk start/mid/end */
+    const unsigned int counts[] = { 0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129 };
+    const int exp_pf[]          = { 0, 0,  0,  0,  1, 47, 48, 48,  95,  96,  96 };
+    for (unsigned int ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        reset_pmap();
+        ppnum_t arr[129];
+        for (unsigned int j = 0; j < counts[ci]; j++) {
+            arr[j] = j + 1;
+            g_pv_head_table[arr[j]] = PVH_TYPE_NULL;
+            g_pp_attr_table[arr[j]] = VM_WIMG_WCOMB | PP_ATTR_NOENCRYPT | PP_ATTR_UNRELATED;
+        }
+        pmap_batch_recycle_unmapped_pages_sim(arr, counts[ci], true, true);
+        assert(g_prefetch_count == exp_pf[ci]);
+        assert(g_preempt_level == 0);
+        for (unsigned int j = 0; j < counts[ci]; j++) {
+            assert(g_pp_attr_table[arr[j]] == PP_ATTR_UNRELATED);
+        }
+    }
+    reset_pmap();
+    ppnum_t mix[129];
+    for (unsigned int j = 0; j < 129; j++) {
+        mix[j] = j + 1;
+        g_pv_head_table[mix[j]] = PVH_TYPE_NULL;
+        bool is_fb = (j == 0 || j == 32 || j == 63 || j == 64 || j == 128);
+        g_pp_attr_table[mix[j]] = (pp_attr_t)((is_fb ? VM_WIMG_WTHRU : VM_WIMG_WCOMB) | PP_ATTR_NOENCRYPT | PP_ATTR_UNRELATED);
+    }
+    pmap_batch_recycle_unmapped_pages_sim(mix, 129, true, true);
+    assert(g_set_cache_calls == 5 && g_recycle_calls == 5 && g_clear_noencrypt_calls == 5);
+    assert(g_preempt_level == 0);
+    for (unsigned int j = 0; j < 129; j++) {
+        assert(g_pp_attr_table[mix[j]] == PP_ATTR_UNRELATED);
+    }
+
+    /* 9. Nonzero incoming preemption level preserved across sync fallback */
+    reset_pmap();
+    g_preempt_level = 2;
+    g_expected_fb_preempt = 2;
+    g_pv_head_table[20] = PVH_TYPE_NULL;
+    g_pp_attr_table[20] = VM_WIMG_WTHRU | PP_ATTR_NOENCRYPT | PP_ATTR_UNRELATED;
+    one[0] = 20;
+    pmap_batch_recycle_unmapped_pages_sim(one, 1, true, true);
+    assert(g_preempt_level == 2 && g_set_cache_calls == 1 && g_recycle_calls == 1 && g_clear_noencrypt_calls == 1);
+    g_preempt_level = 0;
+    g_expected_fb_preempt = 0;
 }
 
 static void test_queue_reap_matches_upstream_and_preserves_purgeable(void)

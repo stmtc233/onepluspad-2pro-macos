@@ -1,14 +1,15 @@
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index c7e1188..6437219 100644
+index c7e1188..53121f3 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -11191,6 +11191,79 @@ pmap_set_cache_attributes(
+@@ -11191,6 +11191,98 @@ pmap_set_cache_attributes(
  #endif
  }
  
 +#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && \
 +    !defined(APPLE_ARM64_ARCH_FAMILY) && (!defined(XNU_MONITOR) || !XNU_MONITOR)
-+#define PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 8U
++#define PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 16U
++#define PMAP_BATCH_RECYCLE_PREEMPT_CHUNK     64U
 +
 +/*
 + * Batched WIMG reset, recycle check, and NOENCRYPT clear for dying managed
@@ -16,65 +17,83 @@ index c7e1188..6437219 100644
 + *
 + * Keeps the full pvh_lock() serialization contract required for WIMG updates,
 + * reuses pmap_wimg_needs_sync(), and fuses WIMG + PP_ATTR_NOENCRYPT clearing
-+ * into a single pp_attr_table atomic update while overlapping random
-+ * pv_head_table / pp_attr_table DRAM misses via 8-ahead prefetch. Mapped or
-+ * sync-requiring pages fall back to the standard per-page helpers in full
-+ * (including pmap_recycle_page()).
++ * into a single relaxed atomic pp_attr_table update (ordered by pvh_lock
++ * acquire and pvh_unlock release). Disables preemption in bounded 64-page
++ * chunks so pvh_unlock() skips 64 per-page AST checks, re-enabling preemption
++ * around any slow fallback. Prefetches pv_head_table for write (rw=1) and
++ * pp_attr_table 16 pages ahead to avoid RFO upgrade stalls on pvh_lock().
 + */
 +void
 +pmap_batch_recycle_unmapped_pages(const ppnum_t *pns, unsigned int count, bool reset_wimg)
 +{
-+	for (unsigned int i = 0; i < count; i++) {
-+		if (i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE < count) {
-+			const pmap_paddr_t pf_pa = ptoa(pns[i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE]);
-+			if (__probable(pa_valid(pf_pa))) {
-+				const unsigned int pf_pai = pa_index(pf_pa);
-+				__builtin_prefetch(pai_to_pvh(pf_pai), 0, 0);
-+				__builtin_prefetch((const void *)(uintptr_t)&pp_attr_table[pf_pai], 1, 0);
++	for (unsigned int start = 0; start < count; ) {
++		const unsigned int rem = count - start;
++		const unsigned int chunk = rem > PMAP_BATCH_RECYCLE_PREEMPT_CHUNK ?
++		    PMAP_BATCH_RECYCLE_PREEMPT_CHUNK : rem;
++		const unsigned int end = start + chunk;
++
++		disable_preemption();
++		for (unsigned int i = start; i < end; i++) {
++			if (end - i > PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE) {
++				const pmap_paddr_t pf_pa = ptoa(pns[i + PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE]);
++				if (__probable(pa_valid(pf_pa))) {
++					const unsigned int pf_pai = pa_index(pf_pa);
++					__builtin_prefetch(pai_to_pvh(pf_pai), 1, 0);
++					__builtin_prefetch((const void *)(uintptr_t)&pp_attr_table[pf_pai], 1, 0);
++				}
 +			}
-+		}
 +
-+		const ppnum_t pn = pns[i];
-+		const pmap_paddr_t pa = ptoa(pn);
-+		if (__improbable(!pa_valid(pa))) {
-+			/* Preserves upstream panic on unmanaged canonical pages. */
-+			pmap_recycle_page(pn);
-+			continue;
-+		}
-+
-+		const unsigned int pai = pa_index(pa);
-+		pvh_lock(pai);
-+		if (__improbable(!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL))) {
-+			pvh_unlock(pai);
-+			if (reset_wimg) {
-+				pmap_set_cache_attributes(pn, 0);
-+			}
-+			pmap_recycle_page(pn);
-+			pmap_clear_noencrypt(pn);
-+			continue;
-+		}
-+
-+		const pp_attr_t attr = pp_attr_table[pai];
-+		pp_attr_t clear_mask = 0;
-+		if (reset_wimg) {
-+			const unsigned int wimg_prev = (attr & PP_ATTR_WIMG_MASK) ?
-+			    (attr & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
-+			if (__improbable(pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT))) {
-+				pvh_unlock(pai);
-+				pmap_set_cache_attributes(pn, 0);
++			const ppnum_t pn = pns[i];
++			const pmap_paddr_t pa = ptoa(pn);
++			if (__improbable(!pa_valid(pa))) {
++				enable_preemption();
++				/* Preserves upstream panic on unmanaged canonical pages. */
 +				pmap_recycle_page(pn);
-+				pmap_clear_noencrypt(pn);
++				disable_preemption();
 +				continue;
 +			}
-+			clear_mask |= PP_ATTR_WIMG_MASK;
-+		}
++
++			const unsigned int pai = pa_index(pa);
++			pvh_lock(pai);
++			if (__improbable(!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL))) {
++				pvh_unlock(pai);
++				enable_preemption();
++				if (reset_wimg) {
++					pmap_set_cache_attributes(pn, 0);
++				}
++				pmap_recycle_page(pn);
++				pmap_clear_noencrypt(pn);
++				disable_preemption();
++				continue;
++			}
++
++			const pp_attr_t attr = pp_attr_table[pai];
++			pp_attr_t clear_mask = 0;
++			if (reset_wimg) {
++				const unsigned int wimg_prev = (attr & PP_ATTR_WIMG_MASK) ?
++				    (attr & PP_ATTR_WIMG_MASK) : VM_WIMG_DEFAULT;
++				if (__improbable(pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT))) {
++					pvh_unlock(pai);
++					enable_preemption();
++					pmap_set_cache_attributes(pn, 0);
++					pmap_recycle_page(pn);
++					pmap_clear_noencrypt(pn);
++					disable_preemption();
++					continue;
++				}
++				clear_mask |= PP_ATTR_WIMG_MASK;
++			}
 +#if DEVELOPMENT || DEBUG
-+		clear_mask |= PP_ATTR_NOENCRYPT;
++			clear_mask |= PP_ATTR_NOENCRYPT;
 +#endif /* DEVELOPMENT || DEBUG */
-+		if ((attr & clear_mask) != 0) {
-+			ppattr_clear_bits(pai, clear_mask);
++			if ((attr & clear_mask) != 0) {
++				/* Ordered by pvh_lock() acquire and pvh_unlock() release; still atomic vs refmod. */
++				os_atomic_andnot(&pp_attr_table[pai], clear_mask, relaxed);
++			}
++			pvh_unlock(pai);
 +		}
-+		pvh_unlock(pai);
++		enable_preemption();
++		start = end;
 +	}
 +}
 +#endif /* defined(__arm64__) && !__ARM_PTE_PHYSMAP__ && !APPLE_ARM64_ARCH_FAMILY && !XNU_MONITOR */

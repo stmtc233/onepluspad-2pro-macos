@@ -2031,6 +2031,10 @@ END { exit !(pred && dep && pred < dep) }
 ' "$series"
 patch="kernel/patches/xnu-12377.121.6/local/vm-fast-reap-and-pmap-recycle.patch"
 grep -q 'pvh_lock(pai);' "$patch"
+grep -q '__builtin_prefetch(pai_to_pvh(pf_pai), 1, 0);' "$patch"
+grep -q 'os_atomic_andnot(&pp_attr_table\[pai\], clear_mask, relaxed);' "$patch"
+grep -q 'PMAP_BATCH_RECYCLE_PREFETCH_DISTANCE 16U' "$patch"
+grep -q 'PMAP_BATCH_RECYCLE_PREEMPT_CHUNK' "$patch"
 grep -q 'pmap_wimg_needs_sync(wimg_prev, VM_WIMG_DEFAULT)' "$patch"
 ! grep -q 'VM_PAGE_ON_INACTIVE_INTERNAL_Q' "$patch" || exit 1
 ! grep -q '@@.*pmap_clear_noencrypt' "$patch" || exit 1
