@@ -129,17 +129,20 @@ void palmsAndDisconnect() {
         pad.publish(d.state, send);
     };
     feed(finger);
-    assert(pad.delivered.occupied() && sent == 1);
+    assert(pad.delivered.slots[0].down() && !pad.delivered.slots[0].palm() && sent == 1);
     feed(palm);
-    assert(d.state.slots[0].palm() && pad.palmBlocked && !pad.delivered.occupied() && sent == 2);
+    assert(d.state.slots[0].palm() && pad.delivered.slots[0].palm() && pad.palmMidStroke == 1 && sent == 2);
     feed(finger);
-    assert(!pad.delivered.occupied() && sent == 2);
+    assert(pad.delivered.slots[0].down() && !pad.delivered.slots[0].palm() && pad.palmRecovered == 1 && sent == 3);
     feed(empty);
+    assert(!pad.delivered.occupied() && sent == 4);
+    feed(palm);
+    assert(!pad.delivered.occupied() && pad.palmRestingDropped == 1 && sent == 4);
     feed(finger);
-    assert(!pad.palmBlocked && pad.delivered.occupied() && sent == 3);
+    assert(pad.delivered.occupied() && sent == 5);
     pad.release(send);
     d = {};
-    assert(sent == 4 && !pad.delivered.occupied() && !d.state.occupied());
+    assert(sent == 6 && !pad.delivered.occupied() && !d.state.occupied());
 }
 
 // Exercise every possible 4-bit ID subset with up to five contacts, alternating

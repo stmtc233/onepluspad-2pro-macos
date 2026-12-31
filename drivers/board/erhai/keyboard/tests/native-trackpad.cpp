@@ -21,7 +21,7 @@ static unsigned bits(const uint8_t *p, unsigned first, unsigned width) {
     return value;
 }
 static int signed13(unsigned v) { return (int(v) ^ 4096) - 4096; }
-struct Finger { int x, y; unsigned state, id; };
+struct Finger { int x, y; unsigned state, id, identity; };
 static std::vector<Finger> decode(const InputReport &r, unsigned count, unsigned ms, bool click) {
     assert(r.length == 12 + 9 * count && r.bytes[0] == 2 && r.bytes[1] == click);
     for (unsigned i = 2; i < 7; ++i) assert(!r.bytes[i]);
@@ -32,9 +32,9 @@ static std::vector<Finger> decode(const InputReport &r, unsigned count, unsigned
     for (unsigned n = 12; n < r.length; n += 9) {
         const uint8_t *p = r.bytes + n;
         Finger f = {signed13(bits(p, 0, 13)), signed13(bits(p, 13, 13)),
-                    bits(p, 29, 3), bits(p, 64, 4)};
+                    bits(p, 29, 3), bits(p, 64, 4), bits(p, 26, 3)};
         assert(f.id >= 1 && f.id <= 5);
-        assert(bits(p, 26, 3) == fingerIdentity[f.id - 1] && bits(p, 68, 4) == 8);
+        assert((f.identity == fingerIdentity[f.id - 1] || f.identity == palmIdentity) && bits(p, 68, 4) == 8);
         assert(f.state == 3 || f.state == 4 || f.state == 7);
         bool down = f.state != 7;
         active |= down;
@@ -68,6 +68,7 @@ static void input() {
         auto fingers = decode(frames[0], i+1, ms, false);
         for (unsigned j = 0; j <= i; ++j) {
             assert(fingers[j].id == j+1 && fingers[j].state == (i == j ? 3u : 4u));
+            assert(fingers[j].identity == fingerIdentity[j]);
             assert(fingers[j].x == int(j)-midX && fingers[j].y == midY-int(2*j));
         }
     }
@@ -76,12 +77,12 @@ static void input() {
     assert(frames.size() == 2);
     auto old = decode(frames[0], 5, ms, true)[1];
     auto fresh = decode(frames[1], 5, ms, true)[1];
-    assert(old.state == 7 && old.id == 2 && old.x == 1-midX && old.y == midY-2);
-    assert(fresh.state == 3 && fresh.id == 2 && fresh.x == 15-midX && fresh.y == midY-12);
+    assert(old.state == 7 && old.id == 2 && old.identity == fingerIdentity[1] && old.x == 1-midX && old.y == midY-2);
+    assert(fresh.state == 3 && fresh.id == 2 && fresh.identity == palmIdentity && fresh.x == 15-midX && fresh.y == midY-12);
     // A final move preceding an up in the same packet supplies its stop position.
     assert(feed({0x12,60,0,70,0, 0x10,0,0,0,0,2,0}));
     auto finalPoint = decode(frames.at(0),5,ms,false)[1];
-    assert(finalPoint.state == 7 && finalPoint.x == 60-midX && finalPoint.y == midY-70);
+    assert(finalPoint.state == 7 && finalPoint.identity == palmIdentity && finalPoint.x == 60-midX && finalPoint.y == midY-70);
     assert(feed({0x12,15,0,12,0,1,0}));
     const int xs[] = {0, cover.maxX, 65535};
     const int ys[] = {0, cover.maxY, 65535};
@@ -331,7 +332,7 @@ static void clockAndHeartbeat() {
 }
 
 static void palmRejection() {
-    // 1. Resting palm on an empty pad emits no HID report.
+    // 1. Resting palm on an empty pad emits no HID report and suppresses palm-only clicks.
     {
         Trackpad pad{};
         unsigned sends = 0;
@@ -339,71 +340,136 @@ static void palmRejection() {
         Contacts palmOnly{};
         palmOnly.slots[0] = {500, 500, 2};
         pad.publish(palmOnly, send);
+        palmOnly.buttons = 1;
+        pad.publish(palmOnly, send);
         pad.publish(palmOnly.released(), send);
-        assert(sends == 0 && !pad.delivered.occupied() && !pad.palmBlocked);
+        assert(sends == 0 && !pad.delivered.occupied() && pad.palmRestingDropped == 2);
     }
-    // 2. Resting palm beside a dragging finger is stripped without cancelling the finger.
+    // 2. Resting palm beside a dragging finger is stripped without affecting the finger.
     {
         Trackpad pad{};
-        std::vector<Contacts> sent;
-        auto send = [&](const Contacts &, const Contacts &now) { sent.push_back(now); return true; };
+        std::vector<InputReport> reports;
+        auto send = [&](const Contacts &last, const Contacts &now) {
+            InputReport r{};
+            r.encode(last, now, cover, reports.size());
+            reports.push_back(r);
+            return true;
+        };
         Contacts f{};
         f.slots[0] = {300, 400, 3};
         f.slots[1] = {900, 700, 2};  // resting palm (down=1, finger=0)
         pad.publish(f, send);
-        assert(sent.size() == 1 && sent.back().slots[0].down() && !sent.back().slots[1].down());
-        assert(!pad.palmBlocked);
+        assert(reports.size() == 1 && pad.delivered.slots[0].down() && !pad.delivered.slots[1].down());
+        auto d0 = decode(reports.back(), 1, 0, false);
+        assert(d0[0].id == 1 && d0[0].identity == fingerIdentity[0]);
+        assert(pad.palmRestingDropped == 1 && pad.palmMidStroke == 0);
         f.slots[0] = {350, 420, 3};
         pad.publish(f, send);
-        assert(sent.size() == 2 && sent.back().slots[0].x == 350 && !sent.back().slots[1].down());
+        assert(reports.size() == 2 && pad.delivered.slots[0].x == 350 && !pad.delivered.slots[1].down());
         pad.publish(f.released(), send);
-        assert(sent.size() == 3 && !pad.delivered.occupied());
+        assert(reports.size() == 3 && !pad.delivered.occupied());
     }
-    // 3. A followed finger turning into a palm cancels every active touch and blocks until all lift.
+    // 3. Multi-slot mid-stroke palm keeps the other finger moving and encodes only the palm slot as identity 6.
     {
         Trackpad pad{};
-        std::vector<Contacts> sent;
-        auto send = [&](const Contacts &, const Contacts &now) { sent.push_back(now); return true; };
+        std::vector<InputReport> reports;
+        auto send = [&](const Contacts &last, const Contacts &now) {
+            InputReport r{};
+            r.encode(last, now, cover, reports.size());
+            reports.push_back(r);
+            return true;
+        };
         Contacts two{};
         two.slots[0] = {300, 400, 3};
         two.slots[1] = {600, 400, 3};
         pad.publish(two, send);
-        assert(sent.size() == 1 && pad.delivered.slots[0].down() && pad.delivered.slots[1].down());
-        // Slot 1 turns palm: cancels both slot 0 and slot 1 and blocks further frames.
+        assert(reports.size() == 1 && pad.delivered.slots[0].down() && pad.delivered.slots[1].down());
+        // Slot 1 turns palm: slot 0 stays active, slot 1 switches to MT2 palm identity (6).
         two.slots[1].flags = 2;
         pad.publish(two, send);
-        assert(sent.size() == 2 && !sent.back().occupied() && !pad.delivered.occupied() && pad.palmBlocked);
-        // Moving while still touching stays blocked.
+        assert(reports.size() == 2 && pad.delivered.slots[0].down() && !pad.delivered.slots[0].palm());
+        assert(pad.delivered.slots[1].down() && pad.delivered.slots[1].palm());
+        assert(pad.palmMidStroke == 1 && pad.palmMidStrokeMulti == 1 && pad.palmRecovered == 0);
+        auto d1 = decode(reports.back(), 2, 1, false);
+        assert(d1[0].identity == fingerIdentity[0] && d1[0].state == 4);
+        assert(d1[1].identity == palmIdentity && d1[1].state == 4);
+        // Slot 0 keeps tracking while slot 1 stays marked as palm (not double-counted).
         two.slots[0].x = 320;
         pad.publish(two, send);
-        two.slots[1].flags = 0;  // slot 1 lifted, slot 0 still down -> still blocked
+        assert(reports.size() == 3 && pad.delivered.slots[0].x == 320 && pad.palmMidStroke == 1);
+        auto d2 = decode(reports.back(), 2, 2, false);
+        assert(d2[0].x == 320 - midX && d2[0].identity == fingerIdentity[0]);
+        assert(d2[1].identity == palmIdentity && d2[1].state == 4);
+        // Lifting slot 1 emits phase 7 with palm identity while slot 0 remains down.
+        two.slots[1].flags = 0;
         pad.publish(two, send);
-        assert(sent.size() == 2 && pad.palmBlocked);
-        // Once all contacts lift, block clears and a fresh finger tracks normally.
+        auto d3 = decode(reports.back(), 2, 3, false);
+        assert(d3[0].state == 4 && d3[0].identity == fingerIdentity[0]);
+        assert(d3[1].state == 7 && d3[1].identity == palmIdentity);
         pad.publish(Contacts{}, send);
-        assert(sent.size() == 2 && !pad.palmBlocked);
-        Contacts fresh{};
-        fresh.slots[0] = {500, 500, 3};
-        pad.publish(fresh, send);
-        assert(sent.size() == 3 && pad.delivered.slots[0].down());
+        assert(!pad.delivered.occupied());
     }
-    // 4. A lost lift after palm cancellation must not block a fresh finger in another slot.
+    // 4. Single-slot 3 -> 2 -> 3 glitch recovers seamlessly without lifting; palm-only clicks are gated.
     {
         Trackpad pad{};
-        auto send = [](const Contacts &, const Contacts &) { return true; };
+        std::vector<InputReport> reports;
+        auto send = [&](const Contacts &last, const Contacts &now) {
+            InputReport r{};
+            r.encode(last, now, cover, reports.size());
+            reports.push_back(r);
+            return true;
+        };
+        Contacts c{};
+        c.slots[0] = {400, 400, 3};
+        pad.publish(c, send);
+        assert(decode(reports.back(), 1, 0, false)[0].identity == fingerIdentity[0]);
+        // Turn palm + press mechanical switch: new click is suppressed while palm-only.
+        c.slots[0].flags = 2;
+        c.buttons = 1;
+        pad.publish(c, send);
+        assert(pad.palmMidStroke == 1 && pad.palmMidStrokeMulti == 0 && !pad.delivered.buttons);
+        auto dp = decode(reports.back(), 1, 1, false);
+        assert(dp[0].state == 4 && dp[0].identity == palmIdentity);
+        // Confidence returns without lifting: identity returns to fingerIdentity[0].
+        c.slots[0].flags = 3;
+        c.buttons = 0;
+        pad.publish(c, send);
+        assert(pad.palmRecovered == 1);
+        auto dr = decode(reports.back(), 1, 2, false);
+        assert(dr[0].state == 4 && dr[0].identity == fingerIdentity[0]);
+        // A click already held before turning palm is preserved.
+        c.buttons = 1;
+        pad.publish(c, send);
+        assert(pad.delivered.buttons == 1);
+        c.slots[0].flags = 2;
+        pad.publish(c, send);
+        assert(pad.delivered.buttons == 1 && decode(reports.back(), 1, 4, true)[0].identity == palmIdentity);
+    }
+    // 5. A lost lift after mid-stroke palm still triggers heartbeat recovery and clears cleanly.
+    {
+        Trackpad pad{};
+        std::vector<InputReport> reports;
+        auto send = [&](const Contacts &last, const Contacts &now) {
+            InputReport r{};
+            r.encode(last, now, cover, reports.size());
+            reports.push_back(r);
+            return true;
+        };
         auto &c = pad.raw;
         c.slots[0] = {400, 400, 3};
         pad.publish(c, send);
         c.slots[0].flags = 2;
         pad.publish(c, send);
-        assert(pad.palmBlocked && !pad.delivered.occupied());
+        assert(pad.occupied() && pad.delivered.slots[0].palm());
         assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 1500));
         assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));
         pad.release(send);
-        assert(!pad.palmBlocked && !pad.delivered.occupied() && !c.occupied());
+        assert(!pad.delivered.occupied() && !c.occupied());
+        auto dl = decode(reports.back(), 1, 2, false);
+        assert(dl[0].state == 7 && dl[0].identity == palmIdentity);
         c.slots[1] = {500, 500, 3};
         pad.publish(c, send);
-        assert(pad.delivered.slots[1].down());
+        assert(pad.delivered.slots[1].down() && !pad.delivered.slots[1].palm());
     }
 }
 

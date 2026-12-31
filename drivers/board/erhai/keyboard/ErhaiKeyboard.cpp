@@ -513,6 +513,12 @@ void counts() {
     count("TouchpadPauses",session.touchPauses);count("TouchpadPausesWorkerBusy",session.touchPausesBusy);
     count("KeyPacketsBeforeStart",session.earlyKeys);
     count("TouchpadDelivered",session.touchDelivered);count("TouchpadDeliveryFailures",session.touchFailures);
+    if (auto *h = devices[1]) {
+        count("TouchpadPalmRestingDropped", h->pad.palmRestingDropped);
+        count("TouchpadPalmMidStroke", h->pad.palmMidStroke);
+        count("TouchpadPalmMidStrokeMulti", h->pad.palmMidStrokeMulti);
+        count("TouchpadPalmRecovered", h->pad.palmRecovered);
+    }
     count("TouchpadFeatureGets",__atomic_load_n(&session.featureGets,__ATOMIC_RELAXED));
     count("TouchpadFeatureSets",__atomic_load_n(&session.featureSets,__ATOMIC_RELAXED));
     count("TouchpadFeatureFailures",__atomic_load_n(&session.featureFailures,__ATOMIC_RELAXED));

@@ -41,6 +41,9 @@ static_assert(surface.left() >= -32768 && surface.bottom() >= -32768 &&
 // VoodooInputTransducer.h defines thumb=1 through little=5. The cover only has
 // slots; assign index first and keep the assigned identity for the whole path.
 constexpr uint8_t fingerIdentity[erhaiwire::Contacts::slotCount] = {2, 3, 4, 5, 1};
+// Apple HSTouchHIDService MTParserPath_::isPalmContact() recognises finger
+// identity 6 as a firmware-classified palm (Frame 31 record[3] bits 2..4 = 6).
+constexpr uint8_t palmIdentity = 6;
 
 struct InputReport {
     uint8_t bytes[12 + 9 * erhaiwire::Contacts::slotCount];
@@ -66,11 +69,12 @@ struct InputReport {
             unsigned x = Surface::centered(s.x, surface.maxX) & 0x1fff;
             unsigned y = -Surface::centered(s.y, surface.maxY) & 0x1fff;
             unsigned phase = down ? (wasDown ? 4 : 3) : 7;
+            unsigned identity = (down ? s.palm() : last.slots[i].palm()) ? palmIdentity : fingerIdentity[i];
             uint8_t *record = bytes + length;
             record[0] = uint8_t(x);
             record[1] = uint8_t((x >> 8) | (y << 5));
             record[2] = uint8_t(y >> 3);
-            record[3] = uint8_t((y >> 11) | (fingerIdentity[i] << 2) | (phase << 5));
+            record[3] = uint8_t((y >> 11) | (identity << 2) | (phase << 5));
             // VoodooInputSimulatorDevice::constructReportGated's no-pressure sample
             // supplies major/minor, size and pressure when UART only reports XY.
             record[4] = record[5] = down ? 20 : 0;
