@@ -16,7 +16,7 @@ import zipfile
 
 PROJECT = Path(__file__).resolve().parents[2]
 BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
-            'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
+            'usr/local/bin/erhai-camera', 'usr/local/bin/erhai-cover-nfc', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/erhai-osk', 'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard',
@@ -111,8 +111,9 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'cover-nfc', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+        PROJECT / 'drivers/board/erhai/keyboard/Ndef.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
         files['DRIVERS'] / 'camera',
@@ -139,6 +140,7 @@ def _container_compile():
         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
         ('erhai-cover', 'cover', ('erhai-cover.m',), ('CoreBluetooth', 'CoreFoundation', 'Foundation', 'IOKit')),
+        ('erhai-cover-nfc', 'cover-nfc', ('erhai-cover-nfc.c',), ('CoreFoundation', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
         objects = [work / (name + Path(src).suffix + '.o') for src in src_files]

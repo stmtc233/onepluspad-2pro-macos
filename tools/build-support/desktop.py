@@ -61,7 +61,7 @@ DRIVER_UTILITIES = {
     'Sm8750Camera': ('Applications/ErhaiCamera.app/', 'usr/local/bin/erhai-camera',
                      'usr/local/libexec/ErhaiCameraExtension.systemextension/', 'Library/LaunchDaemons/org.erhai.camera.extension.plist'),
     'Sm8750Torch': ('usr/local/bin/erhai-torch',),
-    'ErhaiKeyboard': ('usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
+    'ErhaiKeyboard': ('usr/local/bin/erhai-cover-nfc', 'usr/local/libexec/erhai-cover', 'Library/LaunchAgents/org.erhai.cover.plist'),
     'ErhaiPenCharger': ('usr/local/bin/erhai-pen', 'Applications/ErhaiPen.app/', 'Library/LaunchAgents/org.erhai.pen.plist'),
     'ErhaiAudio': ('System/Library/Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver/',),
 }
