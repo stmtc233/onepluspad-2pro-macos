@@ -1,0 +1,910 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 48e05e9..9b154ef 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -8792,6 +8792,117 @@ pmap_zero_page_with_options(
+ 	bzero_phys_with_options((addr64_t) ptoa(pn), PAGE_SIZE, options);
+ }
+ 
++#define PMAP_PRECLEAN_WCOMB_MAX_PAGES   64U
++#define PMAP_PRECLEAN_WCOMB_CHUNK_PAGES 16U
++
++extern unsigned int pmap_zero_and_set_wcomb_pages(const ppnum_t *pns, unsigned int count);
++
++/*
++ * Zero unmapped regular pages with dc zva, immediately clean+invalidate them
++ * to PoC while still hot in L1D, and mark their pp_attr WIMG as VM_WIMG_WCOMB.
++ * Returns count on success, or 0 without mutating any page on fallback.
++ */
++unsigned int
++pmap_zero_and_set_wcomb_pages(const ppnum_t *pns, unsigned int count)
++{
++#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__) && (!defined(XNU_MONITOR) || !XNU_MONITOR) && (!defined(HAS_MTE) || !HAS_MTE)
++	vm_offset_t vas[PMAP_PRECLEAN_WCOMB_MAX_PAGES];
++	unsigned int pais[PMAP_PRECLEAN_WCOMB_MAX_PAGES];
++
++	if (pns == NULL || count == 0 || count > PMAP_PRECLEAN_WCOMB_MAX_PAGES) {
++		return 0;
++	}
++
++	for (unsigned int i = 0; i < count; i++) {
++		const pmap_paddr_t pa = ptoa(pns[i]);
++		if (!pa_valid(pa) || !pmap_valid_address(pa)) {
++			return 0;
++		}
++		vm_size_t run = PAGE_SIZE;
++		const vm_offset_t va = phystokv_range(pa, &run);
++		if (va == 0 || run != PAGE_SIZE || (va & PAGE_MASK) != 0) {
++			return 0;
++		}
++		const unsigned int pai = pa_index(pa);
++		pvh_lock(pai);
++		const bool unmapped = pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL);
++		const unsigned int wimg_raw = pp_attr_table[pai] & PP_ATTR_WIMG_MASK;
++		const unsigned int wimg_prev = wimg_raw ? wimg_raw : VM_WIMG_DEFAULT;
++		pvh_unlock(pai);
++		if (!unmapped || wimg_prev != VM_WIMG_DEFAULT) {
++			return 0;
++		}
++		vas[i] = va;
++		pais[i] = pai;
++	}
++
++	disable_preemption();
++	if (__improbable(getCpuDatap()->cpu_cache_dispatch != NULL)) {
++		enable_preemption();
++		return 0;
++	}
++	for (unsigned int base = 0; base < count; base += PMAP_PRECLEAN_WCOMB_CHUNK_PAGES) {
++		const unsigned int end = MIN(base + PMAP_PRECLEAN_WCOMB_CHUNK_PAGES, count);
++		for (unsigned int i = base; i < end; i++) {
++			const vm_offset_t va = vas[i];
++			for (vm_offset_t off = 0; off < PAGE_SIZE; off += (4 << MMU_CLINE)) {
++				__asm__ volatile (
++					"dc zva, %0\n\t"
++					"dc zva, %1\n\t"
++					"dc zva, %2\n\t"
++					"dc zva, %3"
++					:
++					: "r"(va + off + (0 << MMU_CLINE))
++					, "r"(va + off + (1 << MMU_CLINE))
++					, "r"(va + off + (2 << MMU_CLINE))
++					, "r"(va + off + (3 << MMU_CLINE))
++					: "memory");
++			}
++		}
++		__builtin_arm_dmb(DMB_ISH);
++		for (unsigned int i = base; i < end; i++) {
++			const vm_offset_t va = vas[i];
++			for (vm_offset_t off = 0; off < PAGE_SIZE; off += (4 << MMU_CLINE)) {
++				__asm__ volatile (
++					"dc civac, %0\n\t"
++					"dc civac, %1\n\t"
++					"dc civac, %2\n\t"
++					"dc civac, %3"
++					:
++					: "r"(va + off + (0 << MMU_CLINE))
++					, "r"(va + off + (1 << MMU_CLINE))
++					, "r"(va + off + (2 << MMU_CLINE))
++					, "r"(va + off + (3 << MMU_CLINE))
++					: "memory");
++			}
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++	enable_preemption();
++
++	for (unsigned int i = 0; i < count; i++) {
++		if (i + 8U < count) {
++			const unsigned int pf = pais[i + 8U];
++			__builtin_prefetch(pai_to_pvh(pf), 1, 0);
++		}
++		const unsigned int pai = pais[i];
++		pvh_lock(pai);
++		if (__probable(pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL))) {
++			pmap_update_pp_attr_wimg_bits_locked(pai, VM_WIMG_WCOMB);
++			pvh_unlock(pai);
++		} else {
++			pvh_unlock(pai);
++			pmap_set_cache_attributes(pns[i], VM_WIMG_WCOMB);
++		}
++	}
++	return count;
++#else
++	(void)pns;
++	(void)count;
++	return 0;
++#endif /* defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__) && (!defined(XNU_MONITOR) || !XNU_MONITOR) && (!defined(HAS_MTE) || !HAS_MTE) */
++}
++
+ /*
+  *	pmap_zero_part_page
+  *	zeros the specified (machine independent) part of a page.
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..702b75e 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -866,6 +866,76 @@ no_throttle:
+ 	return 0;
+ }
+ 
++extern unsigned int vm_free_magazine_refill_limit;
++extern boolean_t vm_page_creation_may_throttle(unsigned int batch_pages);
++extern void vm_page_creation_account_batch(unsigned int pages);
++
++/*
++ * Conservative side-effect-free precheck matching vm_page_throttled(FALSE):
++ * returns TRUE if any page in a batch of batch_pages could trigger hard or
++ * soft allocation throttling under current task/pressure state.
++ */
++boolean_t
++vm_page_creation_may_throttle(unsigned int batch_pages)
++{
++	task_t curtask = current_task_early();
++	thread_t thread = current_thread();
++
++	if (thread->options & TH_OPT_VMPRIV) {
++		return FALSE;
++	}
++	if (curtask && !curtask->active) {
++		return FALSE;
++	}
++
++	const uint64_t free_draw = (uint64_t)batch_pages + vm_free_magazine_refill_limit;
++	const bool near_throttle_limit =
++	    (uint64_t)vm_page_free_count < (uint64_t)vm_page_throttle_limit + free_draw;
++
++	if (NEED_TO_HARD_THROTTLE_THIS_TASK() ||
++	    (near_throttle_limit &&
++	    proc_get_effective_thread_policy(thread, TASK_POLICY_IO) >= THROTTLE_LEVEL_THROTTLED)) {
++		return TRUE;
++	}
++
++	if ((near_throttle_limit ||
++	    (VM_CONFIG_COMPRESSOR_IS_PRESENT && SWAPPER_NEEDS_TO_UNTHROTTLE())) &&
++	    (vm_page_free_wanted != 0 || vm_page_free_wanted_privileged != 0) &&
++	    ((uint64_t)thread->t_page_creation_count + batch_pages >
++	    (uint64_t)(VM_PAGE_CREATION_THROTTLE_PERIOD_SECS *
++	    VM_PAGE_CREATION_THROTTLE_RATE_PER_SEC))) {
++		return TRUE;
++	}
++
++	return FALSE;
++}
++
++/*
++ * Account a batch of newly created zero-fill pages on the calling thread's
++ * page-creation throttle state, matching vm_page_throttled(FALSE).
++ */
++void
++vm_page_creation_account_batch(unsigned int pages)
++{
++	task_t curtask = current_task_early();
++	thread_t thread = current_thread();
++
++	if (pages == 0 || (thread->options & TH_OPT_VMPRIV)) {
++		return;
++	}
++	if (curtask && !curtask->active) {
++		return;
++	}
++	if (thread->t_page_creation_throttled) {
++		thread->t_page_creation_throttled = 0;
++	}
++	if (pages > UINT32_MAX - thread->t_page_creation_count) {
++		thread->t_page_creation_count = UINT32_MAX;
++	} else {
++		thread->t_page_creation_count += pages;
++	}
++}
++
+ extern boolean_t vm_pageout_running;
+ static __attribute__((noinline, not_tail_called)) void
+ __VM_FAULT_THROTTLE_FOR_PAGEOUT_SCAN__(
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1a..343683c 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -8478,6 +8478,19 @@ done:
+ }
+ 
+ 
++extern unsigned int vm_page_grab_batch(
++	vm_grab_options_t options,
++	vm_page_t *out,
++	unsigned int max_pages);
++extern unsigned int pmap_zero_and_set_wcomb_pages(
++	const ppnum_t *pns,
++	unsigned int count);
++extern boolean_t vm_page_creation_may_throttle(unsigned int batch_pages);
++extern void vm_page_creation_account_batch(unsigned int pages);
++
++#define IOPL_WIRE_EMPTY_GRAB_BATCH     64U
++#define IOPL_WIRE_EMPTY_PRECLEAN_BATCH 64U
++
+ static kern_return_t
+ vm_object_iopl_wire_empty(
+ 	vm_object_t             object,
+@@ -8487,24 +8500,32 @@ vm_object_iopl_wire_empty(
+ 	vm_tag_t                tag,
+ 	vm_object_offset_t     *dst_offset,
+ 	int                     page_count,
+-	int                    *page_grab_count)
+-{
+-	vm_page_t         dst_page;
+-	boolean_t         no_zero_fill = FALSE;
+-	int               interruptible;
+-	int               pages_wired = 0;
+-	int               entry = 0;
+-	struct vmpi_acct  delayed_acct = { };
+-	kern_return_t     ret = KERN_SUCCESS;
+-	vm_grab_options_t grab_options;
+-	ppnum_t           phys_page;
++	int                    *page_grab_count,
++	boolean_t               throttle_check,
++	int                    *wired_count_out,
++	boolean_t              *precleaned_out,
++	boolean_t              *precleaned_any_out)
++{
++	vm_page_t          batch[IOPL_WIRE_EMPTY_GRAB_BATCH];
++	boolean_t          no_zero_fill = FALSE;
++	boolean_t          precleaned_any = FALSE;
++	boolean_t          all_precleaned = FALSE;
++	boolean_t          bailed_out = FALSE;
++	int                interruptible;
++	int                pages_wired = 0;
++	int                total_inserted = 0;
++	int                entry = 0;
++	struct vmpi_acct   delayed_acct = { };
++	kern_return_t      ret = KERN_SUCCESS;
++	vm_grab_options_t  grab_options;
++	ppnum_t            phys_page;
+ 
+ 	vm_object_lock_assert_exclusive(object);
+-	assert(object->purgable != VM_PURGABLE_VOLATILE);
+-	assert(object->purgable != VM_PURGABLE_EMPTY);
++	assert(object->resident_page_count == 0);
+ 	assert(object->pager == NULL);
+ 	assert(object->vo_copy == NULL);
+ 	assert(object->shadow == NULL);
++	assert(!object->shadow_severed);
+ 
+ 	if (cntrl_flags & UPL_SET_INTERRUPTIBLE) {
+ 		interruptible = THREAD_ABORTSAFE;
+@@ -8515,17 +8536,62 @@ vm_object_iopl_wire_empty(
+ 	if (cntrl_flags & (UPL_NOZEROFILL | UPL_NOZEROFILLIO)) {
+ 		no_zero_fill = TRUE;
+ 	}
++	const boolean_t unlock_around_batch = !no_zero_fill;
++	const unsigned int initial_purgable = object->purgable;
++	assert((object->purgable != VM_PURGABLE_VOLATILE &&
++	    object->purgable != VM_PURGABLE_EMPTY) ||
++	    (!no_zero_fill && !object->volatile_fault));
+ 
+-	grab_options = VM_PAGE_GRAB_OPTIONS_NONE;
+-#if CONFIG_SECLUDED_MEMORY
+-	if (object->can_grab_secluded) {
+-		grab_options |= VM_PAGE_GRAB_SECLUDED;
++#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__) && (!defined(XNU_MONITOR) || !XNU_MONITOR) && (!defined(HAS_MTE) || !HAS_MTE)
++	if (page_count > 0 && !no_zero_fill && user_page_list != NULL &&
++	    (object->wimg_bits & VM_WIMG_MASK) == VM_WIMG_WCOMB) {
++		all_precleaned = TRUE;
+ 	}
+-#endif /* CONFIG_SECLUDED_MEMORY */
++#endif
+ 
+-	while (page_count--) {
+-		while ((dst_page = vm_page_grab_options(grab_options))
+-		    == VM_PAGE_NULL) {
++	grab_options = vm_page_grab_options_for_object(object);
++
++	while (page_count > 0) {
++		unsigned int expected_resident = 0;
++		unsigned int want = (unsigned int)page_count;
++		if (want > IOPL_WIRE_EMPTY_GRAB_BATCH) {
++			want = IOPL_WIRE_EMPTY_GRAB_BATCH;
++		}
++		if (throttle_check && __improbable(vm_page_creation_may_throttle(want))) {
++			bailed_out = TRUE;
++			goto done;
++		}
++		if (unlock_around_batch) {
++			/*
++			 * Flush pending wired and insertion accounting before dropping
++			 * vm_object_lock so concurrent purgable control sees exact counts.
++			 */
++			if (pages_wired) {
++				vm_page_lockspin_queues();
++				vm_page_wire_count += pages_wired;
++				vm_page_unlock_queues();
++				pages_wired = 0;
++			}
++			if (delayed_acct.vmpi_inserted) {
++				total_inserted += delayed_acct.vmpi_inserted;
++				vm_page_insert_flush_accounting(object, &delayed_acct);
++				delayed_acct = (struct vmpi_acct){ };
++			}
++			expected_resident = object->resident_page_count;
++			vm_object_paging_begin(object);
++			vm_object_unlock(object);
++		}
++
++		unsigned int got;
++		while ((got = vm_page_grab_batch(grab_options, batch, want)) == 0) {
++			if (throttle_check) {
++				if (unlock_around_batch) {
++					vm_object_lock(object);
++					vm_object_paging_end(object);
++				}
++				bailed_out = TRUE;
++				goto done;
++			}
+ 			OSAddAtomic(page_count, &vm_upl_wait_for_pages);
+ 
+ 			VM_DEBUG_EVENT(vm_iopl_page_wait, DBG_VM_IOPL_PAGE_WAIT, DBG_FUNC_START, vm_upl_wait_for_pages, 0, 0, 0);
+@@ -8538,6 +8604,10 @@ vm_object_iopl_wire_empty(
+ 
+ 				VM_DEBUG_EVENT(vm_iopl_page_wait, DBG_VM_IOPL_PAGE_WAIT, DBG_FUNC_END, vm_upl_wait_for_pages, 0, 0, -1);
+ 
++				if (unlock_around_batch) {
++					vm_object_lock(object);
++					vm_object_paging_end(object);
++				}
+ 				ret = MACH_SEND_INTERRUPTED;
+ 				goto done;
+ 			}
+@@ -8546,58 +8616,152 @@ vm_object_iopl_wire_empty(
+ 			VM_DEBUG_EVENT(vm_iopl_page_wait, DBG_VM_IOPL_PAGE_WAIT, DBG_FUNC_END, vm_upl_wait_for_pages, 0, 0, 0);
+ 		}
+ 
+-		dst_page->vmp_absent = no_zero_fill;
+-		dst_page->vmp_reference = TRUE;
++		boolean_t batch_precleaned = FALSE;
++#if defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__) && !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__) && (!defined(XNU_MONITOR) || !XNU_MONITOR) && (!defined(HAS_MTE) || !HAS_MTE)
++		if (all_precleaned) {
++			ppnum_t pns[IOPL_WIRE_EMPTY_PRECLEAN_BATCH];
++			for (unsigned int k = 0; k < got; k++) {
++				pns[k] = VM_PAGE_GET_PHYS_PAGE(batch[k]);
++			}
++			if (pmap_zero_and_set_wcomb_pages(pns, got) == got) {
++				batch_precleaned = TRUE;
++			} else {
++				all_precleaned = FALSE;
++			}
++		}
++#endif
++		if (!no_zero_fill && !batch_precleaned) {
++			for (unsigned int k = 0; k < got; k++) {
++				pmap_zero_page_with_options(VM_PAGE_GET_PHYS_PAGE(batch[k]),
++#if HAS_MTE
++				    batch[k]->vmp_using_mte ? cppvZeroPageTags :
++#endif /* HAS_MTE */
++				    0);
++			}
++		}
+ 
+-		if (!(cntrl_flags & UPL_COPYOUT_FROM)) {
+-			SET_PAGE_DIRTY(dst_page, FALSE);
++		if (unlock_around_batch) {
++			vm_object_lock(object);
++			vm_object_paging_end(object);
++			const bool object_still_valid = (object->alive &&
++			    !object->blocked_access &&
++			    object->pager == NULL &&
++			    object->vo_copy == NULL &&
++			    object->shadow == NULL &&
++			    !object->shadow_severed &&
++			    !object->volatile_fault &&
++			    (!throttle_check ||
++			    (object->internal &&
++			    !object->code_signed &&
++			    object->paging_offset == 0)) &&
++			    (object->purgable == initial_purgable ||
++			    object->purgable == VM_PURGABLE_NONVOLATILE) &&
++			    (!batch_precleaned ||
++			    (object->wimg_bits & VM_WIMG_MASK) == VM_WIMG_WCOMB) &&
++			    object->resident_page_count == expected_resident &&
++			    *dst_offset <= object->vo_size &&
++			    ((vm_object_offset_t)got << PAGE_SHIFT) <= object->vo_size - *dst_offset);
++			if (__improbable(!object_still_valid)) {
++				if (batch_precleaned) {
++					for (unsigned int k = 0; k < got; k++) {
++						pmap_set_cache_attributes(VM_PAGE_GET_PHYS_PAGE(batch[k]), VM_WIMG_DEFAULT);
++					}
++				}
++				vm_page_lock_queues();
++				for (unsigned int k = 0; k < got; k++) {
++					vm_page_free(batch[k]);
++				}
++				vm_page_unlock_queues();
++				bailed_out = TRUE;
++				goto done;
++			}
+ 		}
+-		if (dst_page->vmp_absent == FALSE) {
+-			assert(dst_page->vmp_q_state == VM_PAGE_NOT_ON_Q);
+-			assert(dst_page->vmp_wire_count == 0);
+-			dst_page->vmp_wire_count++;
+-			dst_page->vmp_q_state = VM_PAGE_IS_IOPL_WIRED;
+-			assert(dst_page->vmp_wire_count);
+-			pages_wired++;
+ 
++		if (throttle_check) {
++			vm_page_creation_account_batch(got);
++		}
++		if (!no_zero_fill) {
+ #if HAS_MTE
+-			mteinfo_increment_wire_count(dst_page);
++			for (unsigned int k = 0; k < got; k++) {
++				if (batch[k]->vmp_using_mte) {
++					KDBG(VMDBG_CODE(DBG_VM_PAGE_MTE_ZFOD) | DBG_FUNC_NONE);
++				}
++			}
+ #endif /* HAS_MTE */
+-
+-			vm_page_wakeup_done(object, dst_page);
++			counter_add(&vm_statistics_zero_fill_count, got);
++			DTRACE_VM2(zfod, int, (int)got, (uint64_t *), NULL);
++		}
++		if (batch_precleaned) {
++			object->set_cache_attr = TRUE;
++			precleaned_any = TRUE;
+ 		}
+ 
+-		vm_page_insert_internal(dst_page, object, *dst_offset, tag,
+-		    VMPI_BATCH_PMAP_OP, &delayed_acct);
++		const int batch_start_entry = entry;
++		const vmpi_flags_t insert_flags =
++		    (!batch_precleaned && user_page_list == NULL) ?
++		    VMPI_NONE : VMPI_BATCH_PMAP_OP;
+ 
+-		if (no_zero_fill == FALSE) {
+-			vm_page_zero_fill(dst_page);
+-		}
++		for (unsigned int k = 0; k < got; k++) {
++			vm_page_t dst_page = batch[k];
+ 
+-		bitmap_set(upl->lite_list, entry);
++			dst_page->vmp_absent = no_zero_fill;
++			dst_page->vmp_reference = TRUE;
+ 
+-		phys_page = VM_PAGE_GET_PHYS_PAGE(dst_page);
++			if (!(cntrl_flags & UPL_COPYOUT_FROM)) {
++				SET_PAGE_DIRTY(dst_page, FALSE);
++			}
++			if (dst_page->vmp_absent == FALSE) {
++				assert(dst_page->vmp_q_state == VM_PAGE_NOT_ON_Q);
++				assert(dst_page->vmp_wire_count == 0);
++				dst_page->vmp_wire_count++;
++				dst_page->vmp_q_state = VM_PAGE_IS_IOPL_WIRED;
++				assert(dst_page->vmp_wire_count);
++				pages_wired++;
+ 
+-		if (phys_page > upl->highest_page) {
+-			upl->highest_page = phys_page;
+-		}
++#if HAS_MTE
++				mteinfo_increment_wire_count(dst_page);
++#endif /* HAS_MTE */
+ 
+-		if (user_page_list) {
+-			user_page_list[entry].phys_addr = phys_page;
+-			user_page_list[entry].absent    = dst_page->vmp_absent;
+-			user_page_list[entry].dirty     = dst_page->vmp_dirty;
+-			user_page_list[entry].free_when_done    = FALSE;
+-			user_page_list[entry].precious  = FALSE;
+-			user_page_list[entry].device    = FALSE;
+-			user_page_list[entry].speculative = FALSE;
+-			user_page_list[entry].cs_validated = FALSE;
+-			user_page_list[entry].cs_tainted = FALSE;
+-			user_page_list[entry].cs_nx     = FALSE;
+-			user_page_list[entry].needed    = FALSE;
+-			user_page_list[entry].mark      = FALSE;
++				vm_page_wakeup_done(object, dst_page);
++			}
++
++			vm_page_insert_internal(dst_page, object, *dst_offset, tag,
++			    insert_flags, &delayed_acct);
++
++			bitmap_set(upl->lite_list, entry);
++
++			phys_page = VM_PAGE_GET_PHYS_PAGE(dst_page);
++
++			if (phys_page > upl->highest_page) {
++				upl->highest_page = phys_page;
++			}
++
++			if (user_page_list) {
++				user_page_list[entry].phys_addr = phys_page;
++				user_page_list[entry].absent    = dst_page->vmp_absent;
++				user_page_list[entry].dirty     = dst_page->vmp_dirty;
++				user_page_list[entry].free_when_done    = FALSE;
++				user_page_list[entry].precious  = FALSE;
++				user_page_list[entry].device    = FALSE;
++				user_page_list[entry].speculative = FALSE;
++				user_page_list[entry].cs_validated = FALSE;
++				user_page_list[entry].cs_tainted = FALSE;
++				user_page_list[entry].cs_nx     = FALSE;
++				user_page_list[entry].needed    = FALSE;
++				user_page_list[entry].mark      = FALSE;
++			}
++			entry++;
++			*dst_offset += PAGE_SIZE_64;
+ 		}
+-		entry++;
+-		*dst_offset += PAGE_SIZE_64;
++		if (unlock_around_batch && !batch_precleaned && user_page_list != NULL) {
++			/*
++			 * Install non-default cache attributes before releasing
++			 * vm_object_lock so published fallback pages are never observable
++			 * (or left resident on interrupt rollback) with default attributes.
++			 */
++			vm_object_set_pmap_cache_attr(object, &user_page_list[batch_start_entry], got, TRUE);
++		}
++		page_count -= (int)got;
+ 	}
+ done:
+ 	if (pages_wired) {
+@@ -8605,15 +8769,21 @@ done:
+ 		vm_page_wire_count += pages_wired;
+ 		vm_page_unlock_queues();
+ 	}
+-	vm_page_insert_flush_accounting(object, &delayed_acct);
++	if (delayed_acct.vmpi_inserted) {
++		total_inserted += delayed_acct.vmpi_inserted;
++		vm_page_insert_flush_accounting(object, &delayed_acct);
++	}
+ 
+ 	assert(page_grab_count);
+-	*page_grab_count = delayed_acct.vmpi_inserted;
++	*page_grab_count = total_inserted;
++	*wired_count_out = entry;
++	*precleaned_out = (ret == KERN_SUCCESS && !bailed_out &&
++	    (all_precleaned || unlock_around_batch));
++	*precleaned_any_out = precleaned_any;
+ 
+ 	return ret;
+ }
+ 
+-
+ kern_return_t
+ vm_object_iopl_request(
+ 	vm_object_t             object,
+@@ -8653,7 +8823,10 @@ vm_object_iopl_request(
+ 	boolean_t               set_cache_attr_needed = FALSE;
+ 	boolean_t               free_wired_pages = FALSE;
+ 	boolean_t               fast_path_empty_req = FALSE;
++	boolean_t               fast_path_empty_throttle = FALSE;
+ 	boolean_t               fast_path_full_req = FALSE;
++	boolean_t               precleaned_wcomb = FALSE;
++	boolean_t               precleaned_any = FALSE;
+ 
+ 	dwp_start = dwp = NULL;
+ 	*upl_ptr = NULL;
+@@ -8891,21 +9064,43 @@ vm_object_iopl_request(
+ 		VM_PAGEOUT_DEBUG(iopl_cow_pages, (size >> PAGE_SHIFT));
+ 	}
+ 	if (!(cntrl_flags & (UPL_NEED_32BIT_ADDR | UPL_BLOCK_ACCESS)) &&
+-	    object->purgable != VM_PURGABLE_VOLATILE &&
+-	    object->purgable != VM_PURGABLE_EMPTY &&
+ 	    object->vo_copy == NULL &&
+-	    size == object->vo_size &&
+-	    offset == 0 &&
+ 	    object->shadow == NULL &&
+ 	    object->pager == NULL) {
+-		if (object->resident_page_count == size_in_pages) {
++		const bool full_non_purgeable = (object->purgable != VM_PURGABLE_VOLATILE &&
++		    object->purgable != VM_PURGABLE_EMPTY &&
++		    size == object->vo_size &&
++		    offset == 0);
++		const unsigned int first_batch = size_in_pages > IOPL_WIRE_EMPTY_GRAB_BATCH ?
++		    IOPL_WIRE_EMPTY_GRAB_BATCH : size_in_pages;
++		/*
++		 * Relax empty-object wiring for 4 KiB-aligned sub-ranges and recycled
++		 * VOLATILE/EMPTY objects while preserving fault-error rejections,
++		 * UPL_HAS_BUSY semantics (no_zero_fill stays full non-purgeable), and
++		 * vm_fault_check() throttling (rechecked per batch, bailing to fault).
++		 */
++		const bool relaxed_empty = (object->internal &&
++		    !object->code_signed &&
++		    !object->volatile_fault &&
++		    !object->shadow_severed &&
++		    object->paging_offset == 0 &&
++		    !no_zero_fill &&
++		    size_in_pages > 0 &&
++		    !vm_page_creation_may_throttle(first_batch) &&
++		    offset <= object->vo_size &&
++		    size > 0 &&
++		    size <= object->vo_size - offset);
++		if (full_non_purgeable && object->resident_page_count == size_in_pages) {
+ 			assert(object != compressor_object);
+ 			assert(!is_kernel_object(object));
+ 			fast_path_full_req = TRUE;
+-		} else if (object->resident_page_count == 0) {
++		} else if (object->resident_page_count == 0 &&
++		    !object->shadow_severed &&
++		    (full_non_purgeable || relaxed_empty)) {
+ 			assert(object != compressor_object);
+ 			assert(!is_kernel_object(object));
+ 			fast_path_empty_req = TRUE;
++			fast_path_empty_throttle = !full_non_purgeable;
+ 			set_cache_attr_needed = TRUE;
+ 		}
+ 	}
+@@ -8930,26 +9125,46 @@ vm_object_iopl_request(
+ 		 * so fall through to the slow path and finish up
+ 		 */
+ 	} else if (fast_path_empty_req) {
++		int wired_count = 0;
+ 		if (cntrl_flags & UPL_REQUEST_NO_FAULT) {
+ 			ret = KERN_MEMORY_ERROR;
+ 			goto return_err;
+ 		}
+ 		ret = vm_object_iopl_wire_empty(object, upl, user_page_list,
+-		    cntrl_flags, tag, &dst_offset, size_in_pages, &page_grab_count);
++		    cntrl_flags, tag, &dst_offset, size_in_pages, &page_grab_count,
++		    fast_path_empty_throttle, &wired_count,
++		    &precleaned_wcomb, &precleaned_any);
+ 
+ 		if (ret) {
+-			free_wired_pages = TRUE;
++			/*
++			 * Zero-filled batches drop vm_object_lock and publish pages, so
++			 * rollback must only release this request's wire reference rather
++			 * than freeing pages another thread may already have observed.
++			 * Unzeroed (lock-held) batches stay exclusively owned and may free.
++			 */
++			free_wired_pages = no_zero_fill;
+ 			goto return_err;
+ 		}
+-		goto finish;
++		if (wired_count == (int)size_in_pages) {
++			goto finish;
++		}
++		/*
++		 * Empty wiring bailed out mid-request (throttling, low free memory,
++		 * or concurrent object change while unlocked); advance cursor and
++		 * finish the remainder via vm_fault_page().
++		 */
++		assert(wired_count >= 0 && wired_count < (int)size_in_pages);
++		assert(dst_offset == offset + ((vm_object_offset_t)wired_count << PAGE_SHIFT));
++		entry = (unsigned int)wired_count;
++		xfer_size -= (upl_size_t)wired_count << PAGE_SHIFT;
+ 	}
+ 
+ 	fault_info.behavior = VM_BEHAVIOR_SEQUENTIAL;
+-	fault_info.lo_offset = offset;
+-	fault_info.hi_offset = offset + xfer_size;
++	fault_info.lo_offset = dst_offset;
++	fault_info.hi_offset = dst_offset + xfer_size;
+ 	fault_info.mark_zf_absent = TRUE;
+ 	fault_info.interruptible = interruptible;
+-	fault_info.batch_pmap_op = TRUE;
++	fault_info.batch_pmap_op = (user_page_list != NULL);
+ 
+ 	while (xfer_size) {
+ 		vm_fault_return_t       result;
+@@ -9345,7 +9560,7 @@ skip_page:
+ 		}
+ 	}
+ finish:
+-	if (user_page_list && set_cache_attr_needed == TRUE) {
++	if (user_page_list && set_cache_attr_needed == TRUE && !precleaned_wcomb) {
+ 		vm_object_set_pmap_cache_attr(object, user_page_list, size_in_pages, TRUE);
+ 	}
+ 
+@@ -9442,6 +9657,9 @@ return_err:
+ 				dw_count--;
+ 			}
+ 		}
++		if (precleaned_any && (dst_page->vmp_absent || free_wired_pages == TRUE)) {
++			pmap_set_cache_attributes(VM_PAGE_GET_PHYS_PAGE(dst_page), VM_WIMG_DEFAULT);
++		}
+ 		vm_page_lock_queues();
+ 
+ 		if (dst_page->vmp_absent || free_wired_pages == TRUE) {
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 5c29bad..290bdce 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -5383,6 +5383,200 @@ restart:
+ 	return VM_PAGE_NULL;
+ }
+ 
++#define VM_PAGE_GRAB_BATCH_MAX 64U
++
++extern unsigned int vm_page_grab_batch(
++	vm_grab_options_t options,
++	vm_page_t *out,
++	unsigned int max_pages);
++
++/*
++ * Grab up to max_pages regular non-zero-filled pages under a single per-CPU
++ * critical section or free-queue refill, finalizing counters and ledger once.
++ */
++unsigned int
++vm_page_grab_batch(
++	vm_grab_options_t options,
++	vm_page_t *out,
++	unsigned int max_pages)
++{
++	if (out == NULL || max_pages == 0) {
++		return 0;
++	}
++	/* VM_PAGE_GRAB_PRIME returns a VM_PAGE_PRIMED sentinel, never an allocated page. */
++	assert((options & VM_PAGE_GRAB_PRIME) == 0);
++	if (__improbable((options & VM_PAGE_GRAB_PRIME) != 0)) {
++		return 0;
++	}
++	if (max_pages > VM_PAGE_GRAB_BATCH_MAX) {
++		max_pages = VM_PAGE_GRAB_BATCH_MAX;
++	}
++#if HAS_MTE
++	vm_page_t single = vm_page_grab_options(options);
++	if (single != VM_PAGE_NULL) {
++		out[0] = single;
++		return 1;
++	}
++	return 0;
++#else
++	unsigned int got = 0;
++
++	if (max_pages == 1 ||
++	    (options & VM_PAGE_GRAB_ZERO_FILL) != 0
++#if XNU_VM_HAS_DELAYED_PAGES
++	    || __improbable(vm_delayed_count > 0 &&
++	    vm_page_free_count <= vm_page_free_target)
++#endif /* XNU_VM_HAS_DELAYED_PAGES */
++	    ) {
++		vm_page_t single = vm_page_grab_options(options);
++		if (single != VM_PAGE_NULL) {
++			out[0] = single;
++			return 1;
++		}
++		return 0;
++	}
++
++	if (current_thread()->options & TH_OPT_VMPRIV) {
++		options |= VM_PAGE_GRAB_VM_PRIV;
++	}
++
++	disable_preemption();
++	vm_page_pcpu_t vmp_pcpu = PERCPU_GET(vm_page_pcpu);
++	vm_page_t *cpu_list = &vmp_pcpu->free_pages;
++	while (got < max_pages) {
++		vm_page_t mem = _vm_page_list_pop(cpu_list);
++		if (mem == VM_PAGE_NULL) {
++			break;
++		}
++#if HIBERNATION
++		if (hibernate_rebuild_needed) {
++			panic("should not modify cpu->free_pages while hibernating");
++		}
++#endif /* HIBERNATION */
++		counter_dec_preemption_disabled(&vm_cpu_free_count);
++		out[got++] = mem;
++	}
++	enable_preemption();
++
++	if (got == 0) {
++		vm_page_list_t list = { };
++		unsigned int target = max_pages + vm_free_magazine_refill_limit;
++
++		vm_free_page_lock_spin();
++#if LCK_MTX_USE_ARCH
++		disable_preemption();
++#endif /* LCK_MTX_USE_ARCH */
++		vmp_pcpu = PERCPU_GET(vm_page_pcpu);
++		cpu_list = &vmp_pcpu->free_pages;
++		while (got < max_pages) {
++			vm_page_t mem = _vm_page_list_pop(cpu_list);
++			if (mem == VM_PAGE_NULL) {
++				break;
++			}
++#if HIBERNATION
++			if (hibernate_rebuild_needed) {
++				panic("should not modify cpu->free_pages while hibernating");
++			}
++#endif /* HIBERNATION */
++			counter_dec_preemption_disabled(&vm_cpu_free_count);
++			out[got++] = mem;
++		}
++		if (got == 0) {
++			if (vm_page_free_count <= vm_page_free_reserved) {
++				if ((options & VM_PAGE_GRAB_VM_PRIV) == 0 || vm_page_free_count == 0) {
++					target = 0;
++				} else {
++					target = 1;
++				}
++			} else {
++				target = MIN(target, vm_page_free_count - vm_page_free_reserved);
++			}
++#if HIBERNATION
++			if (target > 0 && hibernate_rebuild_needed) {
++				panic("should not modify CPU free_pages while hibernating");
++			}
++#endif /* HIBERNATION */
++#if !LCK_MTX_USE_ARCH
++			disable_preemption();
++#endif /* !LCK_MTX_USE_ARCH */
++			vm_free_page_lock_convert();
++			if (target != 0) {
++				list = vm_page_free_queue_grab(vmp_pcpu, options,
++				    VM_MEMORY_CLASS_REGULAR, target, VM_PAGE_ON_FREE_LOCAL_Q);
++			}
++			if (vm_page_free_count < vm_page_free_min && !vm_pageout_running) {
++				thread_wakeup(&vm_page_free_wanted);
++			}
++			vm_free_page_unlock();
++			VM_CHECK_MEMORYSTATUS;
++			if (list.vmpl_head) {
++				while (got < max_pages && list.vmpl_head) {
++					out[got++] = vm_page_list_pop(&list);
++				}
++				if (list.vmpl_head) {
++					assert(*cpu_list == VM_PAGE_NULL);
++					*cpu_list = list.vmpl_head;
++					counter_add_preemption_disabled(&vm_cpu_free_count, list.vmpl_count);
++				}
++			}
++			enable_preemption();
++		} else {
++#if LCK_MTX_USE_ARCH
++			enable_preemption();
++#endif /* LCK_MTX_USE_ARCH */
++			vm_free_page_unlock();
++		}
++	}
++
++	if (got == 0) {
++		vm_page_t single = vm_page_grab_options(options);
++		if (single != VM_PAGE_NULL) {
++			out[0] = single;
++			return 1;
++		}
++		return 0;
++	}
++
++	task_t task = current_task_early();
++	for (unsigned int i = 0; i < got; i++) {
++		vm_page_t mem = out[i];
++#if MACH_ASSERT
++		if (vm_check_refs_on_alloc) {
++			pmap_recycle_page(VM_PAGE_GET_PHYS_PAGE(mem));
++		}
++		assert(!pmap_is_noencrypt(VM_PAGE_GET_PHYS_PAGE(mem)));
++		assert(mem->vmp_pageq.next == 0 && mem->vmp_pageq.prev == 0 &&
++		    mem->vmp_listq.next == 0 && mem->vmp_listq.prev == 0 &&
++		    mem->vmp_specialq.next == 0 && mem->vmp_specialq.prev == 0 &&
++		    mem->vmp_next_m == 0 &&
++		    mem->vmp_object == 0 &&
++		    mem->vmp_wire_count == 0 &&
++		    mem->vmp_busy &&
++		    !mem->vmp_tabled &&
++		    !mem->vmp_laundry &&
++		    !mem->vmp_pmapped &&
++		    !mem->vmp_wpmapped &&
++		    !mem->vmp_realtime);
++#endif /* MACH_ASSERT */
++		mem->vmp_q_state = VM_PAGE_NOT_ON_Q;
++		VM_PAGE_ZERO_PAGEQ_ENTRY(mem);
++		VM_DEBUG_EVENT(vm_page_grab, DBG_VM_PAGE_GRAB,
++		    DBG_FUNC_NONE, options, 0, 0, 0);
++		if (task != TASK_NULL && task != kernel_task) {
++			if (task->donates_own_pages) {
++				vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_DONATE);
++			} else {
++				vm_page_assign_special_state(mem, VM_PAGE_SPECIAL_Q_BG);
++			}
++		}
++	}
++	ledger_credit(current_thread()->t_ledger,
++	    task_ledgers.pages_grabbed, got);
++	counter_add(&vm_page_grab_count, got);
++	return got;
++#endif /* HAS_MTE */
++}
++
+ vm_grab_options_t
+ vm_page_grab_options_for_object(vm_object_t object __unused)
+ {

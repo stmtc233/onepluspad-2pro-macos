@@ -2013,3 +2013,43 @@ done
 name = "gunyah-abi"
 paths = ["drivers/soc/virt/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "kernel-iopl-fast-wire"
+paths = ["kernel/patches/xnu-12377.121.6/local/vm-fast-iopl-wire-empty-and-bulk-grab.patch", "kernel/patches/xnu-12377.121.6/series", "tests/kernel/test_iopl_fast_wire.c"]
+run = '''
+patch="kernel/patches/xnu-12377.121.6/local/vm-fast-iopl-wire-empty-and-bulk-grab.patch"
+grep -q '^local/vm-fast-iopl-wire-empty-and-bulk-grab.patch$' kernel/patches/xnu-12377.121.6/series
+grep -q 'vm_page_grab_batch(' "$patch"
+grep -q 'pmap_zero_and_set_wcomb_pages(' "$patch"
+grep -q 'PMAP_PRECLEAN_WCOMB_CHUNK_PAGES' "$patch"
+grep -q 'vm_object_paging_begin(object);' "$patch"
+grep -q 'vm_object_unlock(object);' "$patch"
+grep -q 'vm_object_paging_end(object);' "$patch"
+grep -q 'object->resident_page_count == expected_resident' "$patch"
+grep -q 'free_wired_pages = no_zero_fill;' "$patch"
+grep -q 'pmap_zero_page_with_options(' "$patch"
+grep -q 'vm_object_set_pmap_cache_attr(object, &user_page_list\[batch_start_entry\], got, TRUE);' "$patch"
+grep -q 'VMPI_NONE : VMPI_BATCH_PMAP_OP' "$patch"
+grep -q 'fault_info.batch_pmap_op = (user_page_list != NULL);' "$patch"
+grep -q 'precleaned_any && (dst_page->vmp_absent || free_wired_pages == TRUE)' "$patch"
+grep -q 'pmap_set_cache_attributes(VM_PAGE_GET_PHYS_PAGE(dst_page), VM_WIMG_DEFAULT)' "$patch"
+grep -q 'cpu_cache_dispatch != NULL' "$patch"
+grep -q 'defined(__arm64__) && (!defined(__ARM_PTE_PHYSMAP__) || !__ARM_PTE_PHYSMAP__)' "$patch"
+! grep -q '#pragma unroll' "$patch" || exit 1
+! grep -q '__builtin_prefetch(&pp_attr_table' "$patch" || exit 1
+grep -q 'vm_free_magazine_refill_limit' "$patch"
+grep -q '(vm_page_free_wanted != 0 || vm_page_free_wanted_privileged != 0)' "$patch"
+grep -q '!object->volatile_fault' "$patch"
+grep -q '!object->shadow_severed' "$patch"
+grep -q 'vm_page_grab_options_for_object(object)' "$patch"
+grep -q 'vm_page_creation_may_throttle(' "$patch"
+grep -q 'vm_page_creation_account_batch(' "$patch"
+grep -q 'DTRACE_VM2(zfod,' "$patch"
+grep -q 'object->set_cache_attr = TRUE;' "$patch"
+grep -q 'fault_info.hi_offset = dst_offset + xfer_size;' "$patch"
+grep -q 'VM_PAGE_GRAB_PRIME' "$patch"
+grep -q '!no_zero_fill' "$patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -Wunused-but-set-variable -fsanitize=address,undefined -fno-sanitize-recover=all tests/kernel/test_iopl_fast_wire.c -o "$OUT/t"
+"$OUT/t"
+'''
