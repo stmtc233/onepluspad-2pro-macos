@@ -2464,7 +2464,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
     const uint64_t start = mach_absolute_time();
     uint64_t marginAbs = 0, flushAbs = 0;
     nanoseconds_to_absolutetime(500000ULL, &marginAbs);
-    nanoseconds_to_absolutetime(1000000ULL, &flushAbs);   // a pending update is flushed 1 ms before the vblank: linux-sm8750 msm_atomic.c:270
+    nanoseconds_to_absolutetime(goprefresh::kCursorFlushMarginNs, &flushAbs);   // a pending update is flushed 1 ms before the vblank: linux-sm8750 e87020348141 msm_atomic.c:270
     const uint64_t period = effectivePeriodAbs();
     uint32_t lit[2] = {};
     for (unsigned i = 0; i < 2; ++i)
@@ -2542,10 +2542,14 @@ void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
 // for the GPU, draws it, and when a swap waits for it tells the work loop.
 void NativeGopDisplay::copyLoop()
 {
+    uint64_t flushAbs = 0;
+    nanoseconds_to_absolutetime(goprefresh::kCursorFlushMarginNs, &flushAbs);
+    uint64_t cursorDue = 0;
     IOLockLock(fCopyLock);
     while (!fCopyStop) {
         bool on;
         if (fPanelPower.begin(on)) {
+            cursorDue = 0;
             const uint32_t system = fPanelSystem, api = fPanelAPI;
             IOLockUnlock(fCopyLock);
             setPanelPower(on, system, api);
@@ -2558,9 +2562,32 @@ void NativeGopDisplay::copyLoop()
             }
             continue;
         }
-        Job job;
-        if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
+        if (!fPanelPower.canPresent()) {
+            cursorDue = 0;
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+            continue;
+        }
+        Job job;
+        uint64_t waitDue = 0;
+        if (!gopcompose::takeJobOrDefer(fSlot, fBusy, isExternal(), fPanel.flipped, flushAbs, &cursorDue,
+                                        [this](uint64_t *now, uint64_t *lastVsync, uint64_t *period) {
+                                            // Read VSync anchor before nowAbs so both stay ordered without relying on argument order.
+                                            *lastVsync = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
+                                            *now = mach_absolute_time();
+                                            *period = effectivePeriodAbs();
+                                        },
+                                        &job, &waitDue)) {
+            if (waitDue) {
+                // Match linux-sm8750 e87020348141 msm_atomic.c:270 and #571 (d3420119): zero timer leeway so the 1 ms pre-vblank
+                // wakeup is not coalesced past the hardware VSync edge.
+                assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&fSlot), THREAD_UNINT,
+                                                 TIMEOUT_URGENCY_SYS_CRITICAL, waitDue, 0);
+                IOLockUnlock(fCopyLock);
+                thread_block(THREAD_CONTINUE_NULL);
+                IOLockLock(fCopyLock);
+            } else {
+                IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
+            }
             continue;
         }
         IOLockUnlock(fCopyLock);

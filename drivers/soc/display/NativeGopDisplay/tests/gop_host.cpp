@@ -2572,6 +2572,194 @@ static void testScaledPictures()
   pictures.release();
 }
 
+static void testCursorDefer()
+{
+  constexpr uint64_t kPeriod = 200000;   // 8.333 ms at 24 MHz (120 Hz)
+  constexpr uint64_t kMargin = 24000;    // 1 ms at 24 MHz
+  constexpr uint64_t kV0 = 1000000;
+  constexpr uint64_t kDue0 = kV0 + kPeriod - kMargin;   // V0 + 7.333 ms
+  const int f1 = 0, f2 = 0, k1 = 0, k2 = 0;
+  auto makeEnv = [&] {
+    struct Env {
+      Pipeline pipe;
+      Slot slot;
+      Busy busy;
+      LayerChange change;
+      uint64_t cursorDue = 0;
+      uint64_t waitDue = 0;
+      unsigned clockReads = 0;
+      Job frame(const void *base)
+      {
+        SwapLayers s;
+        s.mask = 1;
+        s.surface[0] = base;
+        return pipe.swapJob(s, true, &change);
+      }
+      Job cursor(const void *image, int32_t x)
+      {
+        SwapLayers s;
+        s.mask = 2;
+        s.surface[1] = image;
+        s.cursor.destination.x = x;
+        return pipe.swapJob(s, true, &change);
+      }
+      bool decide(uint64_t now, uint64_t lastVsync, uint64_t period, uint64_t margin, Job *out,
+                  bool external = false, bool flipped = true)
+      {
+        clockReads = 0;
+        return takeJobOrDefer(slot, busy, external, flipped, margin, &cursorDue,
+                              [&](uint64_t *n, uint64_t *v, uint64_t *p) {
+                                ++clockReads;
+                                *n = now;
+                                *v = lastVsync;
+                                *p = period;
+                              },
+                              out, &waitDue);
+      }
+    } env;
+    // Prime layer 0 and layer 1 so subsequent cursor moves have ordered == false.
+    SwapLayers init;
+    init.mask = 3;
+    init.surface[0] = &f1;
+    init.surface[1] = &k1;
+    env.pipe.swapJob(init, true, &env.change);
+    return env;
+  };
+
+  // 1. Standalone cursor arriving right after V0 defers until V0 + period - 1 ms;
+  //    desktop kFull arriving at V0 + 3 ms merges and clears due without reading the clock.
+  {
+    auto env = makeEnv();
+    Job taken;
+    const Job cur = env.cursor(&k1, 10);
+    CHECK(!cur.ordered && cur.kind == Job::kCursor);
+    const Admission a1 = admitSwap(env.slot, env.busy, cur, env.change);
+    CHECK(a1.hadJob && a1.offer == Offer::Taken);
+    CHECK(!env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == kDue0 && env.cursorDue == kDue0 && env.slot.busy && env.clockReads == 1);
+
+    const Job base = env.frame(&f2);
+    const Admission a2 = admitSwap(env.slot, env.busy, base, env.change);
+    CHECK(a2.hadJob && a2.offer == Offer::Merged && a2.displaced.overlay == &k1);
+    CHECK(env.slot.job.kind == Job::kFull && env.slot.job.overlayChanged && !env.slot.job.ordered);
+    CHECK(env.slot.job.cursor.destination.x == 10);
+    CHECK(env.decide(kV0 + 72000, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0);
+    CHECK(taken.kind == Job::kFull && taken.base == &f2 && taken.overlay == &k1 && taken.overlayChanged);
+
+    // 2. Merged kFull still exposes its cursor to takeCursor() and completes the cursor swap in InFlight.
+    InFlight<int, 4> inFlight;
+    int swCur = 1, swBase = 2;
+    inFlight.push({&swCur, 1, cur.serial, true});
+    inFlight.push({&swBase, 2, base.serial, false});
+    const CursorTaken ct = takeCursor(env.slot, env.busy, taken);
+    CHECK(ct.show && !ct.shared && env.busy.cursor == taken.serial);
+    InFlight<int, 4>::Entry out;
+    CHECK(inFlight.popDone(0, env.busy.cursor, &out) && out.swap == &swCur);
+    CHECK(!inFlight.popDone(0, env.busy.cursor, &out));
+    uint64_t done = 0;
+    CHECK(!finishJob(env.busy, &done, 0) && done == base.serial);
+    CHECK(inFlight.popDone(done, env.busy.cursor, &out) && out.swap == &swBase);
+  }
+
+  // 3. Ordered cursor swap (hide/show) replacing a real deferred cursor clears cursorDue and is taken immediately without reading the clock.
+  {
+    auto env = makeEnv();
+    Job taken;
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 15), env.change);
+    CHECK(!env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == kDue0 && env.cursorDue == kDue0 && env.clockReads == 1);
+    const Job hide = env.cursor(nullptr, 0);
+    CHECK(hide.ordered && hide.kind == Job::kCursor);
+    admitSwap(env.slot, env.busy, hide, env.change);
+    CHECK(env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0 && taken.ordered);
+  }
+
+  // 4. Repeated cursor updates never extend or recompute the armed deadline (no re-deferral past V1).
+  {
+    auto env = makeEnv();
+    Job taken;
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 20), env.change);
+    CHECK(!env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == kDue0 && env.cursorDue == kDue0 && env.clockReads == 1);
+    admitSwap(env.slot, env.busy, env.cursor(&k2, 30), env.change);
+    CHECK(env.slot.job.kind == Job::kCursor && env.slot.job.cursor.destination.x == 30);
+    // Changed anchor and period before expiry must still return the original kDue0.
+    CHECK(!env.decide(kV0 + 96000, kV0 + 5000, kPeriod + 10000, kMargin, &taken));
+    CHECK(env.waitDue == kDue0 && env.cursorDue == kDue0 && env.clockReads == 1);
+    // Late evaluation past V1 (after lastVsyncAbs already advanced to V0 + kPeriod): takes immediately, never re-defers.
+    CHECK(env.decide(kV0 + kPeriod + 1600, kV0 + kPeriod, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 1);
+    CHECK(taken.kind == Job::kCursor && taken.cursor.destination.x == 30);
+  }
+
+  // 5. No desktop frame arrives: reaching due clears it and takes the cursor job.
+  {
+    auto env = makeEnv();
+    Job taken;
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 40), env.change);
+    CHECK(!env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken) && env.waitDue == kDue0);
+    CHECK(env.decide(env.waitDue, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 1 && taken.cursor.destination.x == 40);
+  }
+
+  // 6. Empty slot clears any armed deadline and sleeps without reading the clock.
+  {
+    auto env = makeEnv();
+    env.cursorDue = kDue0;
+    Job taken;
+    CHECK(!env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0);
+  }
+
+  // 7. Guard boundaries: pre-vblank window, stale/invalid anchors, copy mode, external display, refresh.
+  {
+    const struct {
+      uint64_t now;
+      uint64_t lastVsync;
+      uint64_t period;
+      uint64_t margin;
+    } immediate[] = {
+        {kDue0, kV0, kPeriod, kMargin},              // unarmed exact equality (now - lastVsync == window)
+        {kV0 + 180000, kV0, kPeriod, kMargin},       // 7.5 ms in (inside pre-vblank window)
+        {kV0 + kPeriod, kV0, kPeriod, kMargin},      // age == period
+        {kV0 + 3 * kPeriod, kV0, kPeriod, kMargin},  // stale anchor
+        {1000, 0, kPeriod, kMargin},                 // no vsync (now < window so !lastVsyncAbs rejects it)
+        {kV0 + 960, kV0, 0, kMargin},                // no period
+        {kV0 + 960, kV0, kPeriod, kPeriod},          // margin == period
+        {kV0 + 960, kV0, kPeriod, kPeriod + 1},      // margin > period
+        {kV0 - 1, kV0, kPeriod, kMargin},            // clock behind anchor
+    };
+    for (const auto &c : immediate) {
+      auto env = makeEnv();
+      Job taken;
+      admitSwap(env.slot, env.busy, env.cursor(&k1, 50), env.change);
+      CHECK(env.decide(c.now, c.lastVsync, c.period, c.margin, &taken));
+      CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 1);
+    }
+
+    auto env = makeEnv();
+    Job taken;
+    // Copy mode (!flipped)
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 50), env.change);
+    env.cursorDue = kDue0;
+    CHECK(env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken, false, false));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0);
+    // External display
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 50), env.change);
+    env.cursorDue = kDue0;
+    CHECK(env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken, true, true));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0);
+    // Refresh job
+    admitSwap(env.slot, env.busy, env.cursor(&k1, 50), env.change);
+    env.slot.job.refresh = true;
+    env.cursorDue = kDue0;
+    CHECK(env.decide(kV0 + 960, kV0, kPeriod, kMargin, &taken));
+    CHECK(env.waitDue == 0 && env.cursorDue == 0 && env.clockReads == 0);
+  }
+}
+
 int main()
 {
     testPresentationContent();
@@ -2596,6 +2784,7 @@ int main()
   testLayers();
   testJobs();
   testCursorOvertakes();
+  testCursorDefer();
   testPanel();
   testRefresh();
   testDamage();
