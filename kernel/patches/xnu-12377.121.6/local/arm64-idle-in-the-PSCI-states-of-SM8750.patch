@@ -135,7 +135,7 @@ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index 7a1b3e6..a134df3 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
-@@ -1 +1,571 @@
+@@ -1 +1,575 @@
 +/*
 + * Copyright (c) 2026 the UniXNU-piano authors. Modifications to XNU under the Apple Public Source License 2.0.
 + *
@@ -512,6 +512,7 @@ index 7a1b3e6..a134df3 100644
 +sm8750_cpuidle_latency_hold(uint32_t max_exit_us)
 +{
 +	int handle = -1;
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
 +	uint32_t tightest = UINT32_MAX;
 +	for (int i = 0; i < SM8750_LATENCY_SLOTS; i++) {
@@ -525,6 +526,7 @@ index 7a1b3e6..a134df3 100644
 +	}
 +	os_atomic_store(&sm8750_latency_us, tightest, release);
 +	simple_unlock(&sm8750_latency_lock);
++	ml_set_interrupts_enabled(istate);
 +	return handle;
 +}
 +
@@ -534,6 +536,7 @@ index 7a1b3e6..a134df3 100644
 +	if (handle < 0 || handle >= SM8750_LATENCY_SLOTS) {
 +		return;
 +	}
++	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_latency_lock, LCK_GRP_NULL);
 +	sm8750_latency_slot[handle] = 0;
 +	uint32_t tightest = UINT32_MAX;
@@ -544,6 +547,7 @@ index 7a1b3e6..a134df3 100644
 +	}
 +	os_atomic_store(&sm8750_latency_us, tightest, release);
 +	simple_unlock(&sm8750_latency_lock);
++	ml_set_interrupts_enabled(istate);
 +}
 +
 +/* ---- the report ---- */
