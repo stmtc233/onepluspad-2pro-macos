@@ -60,4 +60,14 @@ struct Contacts {
         return true;
     }
 };
+// The cover's cmd=3 payload carries the touchpad IC's 16-bit 100 us scan time
+// right before (records, buttons) when length == 5 * records + 4 (MCU 0x40ce30,
+// HID usage 0x0d/0x56). Shorter 5 * records + 2 payloads carry no scan time.
+inline bool touchScanTime(const uint8_t *p, unsigned length, uint16_t &out) {
+    if (length < 4) return false;
+    const unsigned records = p[length - 2];
+    if (records > Contacts::slotCount || length != 5 * records + 4) return false;
+    out = uint16_t(little16(p + 5 * records));
+    return true;
+}
 }

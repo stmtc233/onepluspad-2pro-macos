@@ -579,6 +579,7 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
 
 void releaseTouch() {
     bleDecoder={};
+    session.touchClock.clearScan();
     session.touchRxErr = false;
     if (devices[1]) devices[1]->pad.release(deliverTouch);
 }
@@ -842,15 +843,27 @@ void frame(const uint8_t *f) {
         sendKeys();
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
-        auto publish = [](const erhaiwire::Contacts &next) {
+        const uint64_t nowMs = session.lastRx >= session.touchEpoch ? session.lastRx - session.touchEpoch : 0;
+        uint16_t scan = 0;
+        const bool hasScan = erhaiwire::touchScanTime(d, n, scan);
+        const bool continuing = devices[1]->pad.occupied();
+        bool timed = false;
+        auto publish = [&](const erhaiwire::Contacts &next) {
+            if (!timed) {
+                timed = true;
+                if (hasScan) session.touchClock.sampledScan(nowMs, continuing, scan);
+                else {
+                    session.touchClock.clearScan();
+                    session.touchClock.paced(nowMs);
+                }
+            }
             devices[1]->pad.publish(next, deliverTouch);
         };
         // A pause within a touch is either quiet on the line or a worker that was away from it.
-        if (const uint64_t gap = session.lastRx - session.lastTouchRx; gap >= 40 && devices[1]->pad.occupied()) {
+        if (const uint64_t gap = session.lastRx - session.lastTouchRx; gap >= 40 && continuing) {
             ++session.touchPauses;
             session.touchPausesBusy += 2 * session.waited < gap;
         }
-        session.touchClock.paced(session.lastRx - session.touchEpoch);
         if (devices[1]->pad.raw.update(d, n, publish)) {
             ++session.touchPackets;
             session.lastTouchRx = session.lastRx;
@@ -1067,7 +1080,7 @@ void worker(void *,wait_result_t) {
     auto receiving=[&](){
         session.parser.reset();session.restarted=false;
         session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
-        session.lastTouchRx=0;session.touchRxErr=false;
+        session.lastTouchRx=0;session.touchRxErr=false;session.touchClock.clearScan();
         handshakeAttempted=false;powered=true;
     };
     phase("waiting for unpowered attach sense");

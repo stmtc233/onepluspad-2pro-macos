@@ -86,23 +86,38 @@ struct InputReport {
 // Contacts::update can split one packet into two frames.
 struct FrameClock {
     bool started = false;
+    bool hasScan = false;
+    uint16_t lastScan = 0;
     uint64_t lastMs = 0, readMs = 0;
     int64_t ahead = 0;   // of the time of reading, in 100 us
 
     void reset() { *this = {}; }
+    void clearScan() { hasScan = false; }
 
     // Bluetooth hands over several frames at once, each with the pad's own scan time, in 100 us.
     // `passed` is that time since the touch's last frame, 0 for its first. Linux
     // hid-multitouch.c mt_compute_timestamp adds it up the same way, and starts anew after 1 s.
     void sampled(uint64_t nowMs, uint16_t passed) {
-        const uint64_t gap = nowMs - readMs;
-        if (passed && gap < 1000) ahead += passed - int64_t(10 * gap);
+        const uint64_t gap = nowMs >= readMs ? nowMs - readMs : 1000;
+        if (passed && passed < 10000 && gap < 1000) ahead += passed - int64_t(10 * gap);
         else ahead = lastMs > nowMs ? int64_t(10 * (lastMs - nowMs)) : 0;
         readMs = nowMs;
     }
 
-    // The pogo link gives no scan time. The pad scans every 7 to 9 ms, so frames read together, after a pause, are 7 ms apart
-    // or more. The shortest interval lets the clock fall back to the time of reading.
+    // Wired cmd=3 carries the same 16-bit 100 us scan time as BLE when length == 5*N+4.
+    // Do not pull lastScan backward on a replayed older report (delta >= 1 s within < 1 s).
+    void sampledScan(uint64_t nowMs, bool continuing, uint16_t scan) {
+        const uint64_t gap = nowMs >= readMs ? nowMs - readMs : 1000;
+        const uint16_t passed = (continuing && hasScan) ? uint16_t(scan - lastScan) : 0;
+        if (!continuing || !hasScan || gap >= 1000 || passed < 10000) {
+            lastScan = scan;
+            hasScan = true;
+        }
+        sampled(nowMs, passed);
+    }
+
+    // Fallback for payloads without a hardware scan time (5*N+2). The pad scans every 7 to 9 ms,
+    // so frames read together, after a pause, are 7 ms apart or more.
     void paced(uint64_t nowMs) {
         const uint64_t earliest = lastMs + 7;
         ahead = started && earliest > nowMs ? int64_t(10 * (earliest - nowMs)) : 0;

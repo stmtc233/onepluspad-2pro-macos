@@ -311,6 +311,58 @@ static void clockAndHeartbeat() {
     }));
     assert(timestamps.size() == 2 && timestamps[0] == 42 && timestamps[1] == 43);
 
+    // Wired cmd=3 hardware 100 us scan time (sampledScan):
+    // 1. Batched frames keep exact 8 ms spacing across a 16-bit wrap.
+    clk.reset();
+    clk.sampledScan(500, false, 65500);
+    assert(clk.next(500) == 500);
+    clk.sampledScan(502, true, 44);   // +80 ticks = +8 ms across wrap
+    assert(clk.next(502) == 508);
+    clk.sampledScan(502, true, 124);  // +80 ticks = +8 ms
+    assert(clk.next(502) == 516);
+    // 2. Duplicate scan time (MCU repeated/synthesized report) stays strictly monotonic (+1 ms, not +7 ms).
+    clk.sampledScan(502, true, 124);
+    assert(clk.next(502) == 517);
+    // 3. Backward scan time (MCU replayed cached older report) never jumps ~6.55 s or pulls lastScan back.
+    clk.reset();
+    clk.sampledScan(1000, false, 1000);
+    assert(clk.next(1000) == 1000);
+    clk.sampledScan(1008, true, 990);   // backward delta wraps unsigned to 65526 (>= 10000)
+    assert(clk.next(1008) == 1008);
+    clk.sampledScan(1010, true, 1080);  // delta from preserved lastScan=1000 is +80 (+8 ms)
+    assert(clk.next(1010) == 1016);
+    // Guard also protects direct FrameClock::sampled() callers against wrapped backward deltas.
+    clk.reset();
+    clk.sampled(2000, 0);
+    assert(clk.next(2000) == 2000);
+    clk.sampled(2008, 65526);
+    assert(clk.next(2008) == 2008);
+    // 4. First contact (continuing == false) and clearScan() reset the scan baseline cleanly.
+    clk.reset();
+    clk.sampledScan(500, false, 200);
+    assert(clk.next(500) == 500);
+    clk.sampledScan(510, false, 20000); // new touch ignores old scan counter
+    assert(clk.next(510) == 510);
+    clk.clearScan();
+    clk.sampledScan(518, true, 40000);  // cleared baseline starts fresh
+    assert(clk.next(518) == 518);
+    clk.sampledScan(518, true, 40080);
+    assert(clk.next(518) == 526);
+    // 5. Long pause (>= 1000 ms) within a touch snaps to wall time and refreshes lastScan.
+    clk.sampledScan(1600, true, 50000);
+    assert(clk.next(1600) == 1600);
+    clk.sampledScan(1601, true, 50080);
+    assert(clk.next(1601) == 1608);
+    // 6. Split packet (two next() calls after a single sampledScan()) stays strictly increasing.
+    clk.sampledScan(1601, true, 50160);
+    assert(clk.next(1601) == 1616 && clk.next(1601) == 1617);
+    // 7. Falling back to clearScan() + paced() on 5*N+2 payloads works without stale scan state.
+    clk.clearScan();
+    clk.paced(1601);
+    assert(clk.next(1601) == 1624);
+    clk.sampledScan(1609, true, 100);   // baseline re-established cleanly after fallback
+    assert(clk.next(1609) == 1625);     // monotonic floor above lastMs=1624
+
     // Linux oneplus-pogo-keyboard.c heartbeat rule: never release routine pauses without tp_rx_err;
     // after a UART error, release stuck contacts once touchpad packets stop for >= 250 ms.
     Trackpad pad{};
