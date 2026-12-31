@@ -7,6 +7,7 @@
 #include <stddef.h>
 namespace erhaiwire {
 constexpr uint8_t host = 0xa2, cover = 0xa1;
+constexpr unsigned kMaxPayload = 255, kMaxWire = kMaxPayload + 20; // 8 head + 5 header + payload + 3 crc/end + 4 tail
 inline uint16_t crc16(const uint8_t *data, size_t length) {
     uint16_t crc=0xc596;
     while(length--) {
@@ -15,8 +16,9 @@ inline uint16_t crc16(const uint8_t *data, size_t length) {
     }
     return crc;
 }
-inline unsigned emit(uint8_t (&wire)[32],uint8_t cmd,const uint8_t *data,unsigned size,uint16_t &crc) {
-    if(size>8) return 0;
+template<size_t N>
+inline unsigned emit(uint8_t (&wire)[N],uint8_t cmd,const uint8_t *data,unsigned size,uint16_t &crc) {
+    if(size>kMaxPayload || size+20u>N) return 0;
     unsigned i=0;
     for(;i<8;++i) wire[i]=0x55;
     wire[i++]=0xf1; wire[i++]=host; wire[i++]=cover; wire[i++]=cmd; wire[i++]=size;
@@ -39,6 +41,20 @@ inline int touchpadDisabled(const uint8_t *d,unsigned n) {
 }
 inline int touchpadStatus(const uint8_t *d,unsigned n) {
     return n>=3 && d[0]==0x0c && d[1]==1 ? d[2] : -1;
+}
+// Cover NFC presence event in 0x2f (vendor pogo_keyboard_core.c:561,636-645, firmware 0x40af34):
+// 4-byte payload starting with 07 e0 = near or 08 e1 = far; -1 otherwise.
+inline int nfcEvent(const uint8_t *d,unsigned n) {
+    if(n>=4 && d[0]==0x07 && d[1]==0xe0) return 1;
+    if(n>=4 && d[0]==0x08 && d[1]==0xe1) return 0;
+    return -1;
+}
+// Exact 3-byte general-command replies: 3b 03 06 01 ack (0x41b154) and 3b 03 10 01 ack (0x40b80c).
+inline int nfcSwitchAck(const uint8_t *d,unsigned n) {
+    return n==3 && d[0]==0x06 && d[1]==1 ? d[2] : -1;
+}
+inline int nfcWriteAck(const uint8_t *d,unsigned n) {
+    return n==3 && d[0]==0x10 && d[1]==1 ? d[2] : -1;
 }
 // The cover's battery, 3b 04 0e 02 level state (vendor handle_battery_info): percent, and the charge state in bits 4 and 5. The
 // vendor only logs that one; an attached cover reports 3 while it charges and 2 when full.

@@ -6,6 +6,7 @@
 #include "KeyState.h"
 #include "BleReports.h"
 #include "CoverAttach.h"
+#include "NfcControl.h"
 #include "TrackpadFeatures.h"
 #include "KeyboardBoard.h"
 #include <IOKit/IOLocks.h>
@@ -35,7 +36,7 @@ using erhaiwire::little16;
 struct Pending {
     uint8_t command,sub,payload[255]; unsigned length; uint16_t crc;
     bool echo,reply;
-    uint8_t wire[32];
+    uint8_t wire[erhaiwire::kMaxWire];
 };
 struct CapsTransfer {
     unsigned tx;
@@ -83,9 +84,23 @@ struct Session {
     erhaiwire::AttachState attach;
     erhaiwire::KeyGate keyGate;
     erhaiwire::TouchpadPolicy touchpadPolicy;
+    int nfcNear; // -1 unknown, 0 far, 1 near
+    uint64_t nfcTapCount;
 };
 Session session;
 Session &coverSession() { return session; }
+enum class NfcKind : uint8_t { Switch, Write };
+struct NfcRequest {
+    bool busy, pending, done;
+    NfcKind kind;
+    bool enable;
+    uint8_t ndef[ERHAI_NDEF_MAX_BYTES];
+    unsigned ndefLength;
+    IOReturn result;
+};
+// Single lock guarding gNfcReq; never held across UART transfers.
+static IOLock *gNfcReqLock = nullptr;
+static NfcRequest gNfcReq{};
 static volatile uint32_t sleepWant, sleepDone;
 static volatile int32_t attachSim = -1;
 static struct sysctl_oid gOidAttachSim{}, gOidInject{};
@@ -471,6 +486,21 @@ void publishCoverAttached(bool attached) {
     session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("erhai-keyboard-attached"));
     publishKeyboardInUse(attached);
 }
+void count(const char *name,uint64_t v){session.owner->setProperty(name,v,64);}
+void publishNfcNear(int near) {
+    if (near == session.nfcNear) return;
+    session.nfcNear = near;
+    if (near < 0) {
+        session.owner->removeProperty("CoverNfcNear");
+    } else {
+        if (near == 1) {
+            ++session.nfcTapCount;
+            count("CoverNfcTapCount", session.nfcTapCount);
+        }
+        session.owner->setProperty("CoverNfcNear", near ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+    session.owner->messageClients(kIOMessageServicePropertyChange);
+}
 void setCoverAttached(bool attached) {
     if(!attached) publishBattery({});
     if(session.attach.setHardware(attached)) publishCoverAttached(session.attach.published);
@@ -483,7 +513,6 @@ void syncAttachSim() {
     else session.owner->removeProperty("CoverAttachSim");
     if (session.attach.consumeChange()) publishCoverAttached(session.attach.published);
 }
-void count(const char *name,uint64_t v){session.owner->setProperty(name,v,64);}
 void counts() {
     erhaiuart::publishDma(session.owner);
     count("CoverPowerCycles",session.powerCycles);count("RxBytes",session.rxBytes);count("ValidFrames",session.frames);count("CrcErrors",session.parser.crcErrors);
@@ -657,6 +686,7 @@ void removeHids() {
     }
     for(auto &h:devices) if(h){h->terminate(kIOServiceSynchronous);h->release();h=nullptr;}
     session.online=false;
+    publishNfcNear(-1);
     __atomic_store_n(&gHidOnline,false,__ATOMIC_RELEASE);
 }
 bool publishHid(unsigned i, IOHIDDevice *peer, uint64_t generation) {
@@ -784,6 +814,10 @@ void frame(const uint8_t *f) {
         if(d[0]==5)session.heartbeatLength=n;
         touchpad(v);
     }
+    if(cmd==0x2f && session.synced) {
+        const int ev=erhaiwire::nfcEvent(d,n);
+        if(ev>=0)publishNfcNear(ev);
+    }
     if(cmd==0x39 || cmd==0x3b) {
         if(cmd==0x39) {
             ++session.passthroughFrames;
@@ -811,7 +845,7 @@ void frame(const uint8_t *f) {
         }
         if(d[0]==1 && session.heartbeat){
             session.restarted=true;session.heartbeat=false;session.keyGate.starting(session.lastRx);
-            session.awaitHeartbeat=session.awaitChange=false;releaseInput();
+            session.awaitHeartbeat=session.awaitChange=false;releaseInput();publishNfcNear(-1);
         }
         if(d[0]==5){
             session.heartbeat=true;++session.heartbeats;session.capsSeen=d[2]&1;session.keyGate.ready();
@@ -989,6 +1023,7 @@ void clearControls(const char *state) {
     session.owner->removeProperty("InitialVersionConfirmed");
     session.owner->removeProperty("InitialAwakeConfirmed");
     session.owner->removeProperty("CoverTouchpadOn");
+    session.owner->removeProperty("CoverNfcEnabled");
     session.owner->setProperty("CoverControlPhase",state);
 }
 void queryControls(bool afterBusinessEcho=false) {
@@ -1033,8 +1068,56 @@ bool leds(uint64_t generation,bool target,bool output) {
 constexpr unsigned kIdleWaitMs = 60000;
 IONotifier *gHidMatchedNotifier;
 
+void drainNfcRequest(bool ready) {
+    NfcRequest req{};
+    IOLockLock(gNfcReqLock);
+    if (gNfcReq.pending) {
+        req = gNfcReq;
+        gNfcReq.pending = false;
+    }
+    IOLockUnlock(gNfcReqLock);
+    if (!req.pending) return;
+    IOReturn rc = kIOReturnOffline;
+    if (ready) {
+        auto mapResult = [](Result r) -> IOReturn {
+            if (r == Result::unavailable) return kIOReturnOffline;
+            if (r == Result::echo || r == Result::reply) return kIOReturnTimeout;
+            return kIOReturnIOError;
+        };
+        if (req.kind == NfcKind::Switch) {
+            uint8_t cmd[ERHAI_NFC_SWITCH_PAYLOAD_LEN];
+            const unsigned cmdLen = erhai_nfc_build_switch_payload(cmd, req.enable);
+            const Result r = transfer(0x3a, cmd, cmdLen, true);
+            const auto &p = session.pending;
+            const int ack = r == Result::okay ? erhaiwire::nfcSwitchAck(p.payload, p.length) : -1;
+            if (r == Result::okay && ack == 1) {
+                session.owner->setProperty("CoverNfcEnabled", req.enable ? kOSBooleanTrue : kOSBooleanFalse);
+                rc = kIOReturnSuccess;
+            } else {
+                rc = r == Result::okay ? kIOReturnIOError : mapResult(r);
+            }
+        } else {
+            uint8_t cmd[ERHAI_NFC_WRITE_MAX_PAYLOAD];
+            const unsigned cmdLen = erhai_nfc_build_write_payload(cmd, req.ndef, req.ndefLength);
+            const Result r = transfer(0x3a, cmd, cmdLen, true);
+            const auto &p = session.pending;
+            const int ack = r == Result::okay ? erhaiwire::nfcWriteAck(p.payload, p.length) : -1;
+            if (r == Result::okay && ack == 1) {
+                session.owner->setProperty("CoverNfcEnabled", kOSBooleanTrue);
+                rc = kIOReturnSuccess;
+            } else {
+                rc = r == Result::okay ? kIOReturnIOError : mapResult(r);
+            }
+        }
+    }
+    IOLockLock(gNfcReqLock);
+    gNfcReq.result = rc;
+    gNfcReq.done = true;
+    IOLockWakeup(gNfcReqLock, &gNfcReq, false);
+    IOLockUnlock(gNfcReqLock);
+}
 void worker(void *,wait_result_t) {
-    session.touchpadState=session.touchpadAtSync=-1;
+    session.touchpadState=session.touchpadAtSync=session.nfcNear=-1;
     __atomic_store_n(&bleLock,IOLockAlloc(),__ATOMIC_RELEASE);
     session.owner->setProperty("ChargerReady",kOSBooleanFalse);
     bool watching=erhaicharger::subscribe();
@@ -1074,6 +1157,7 @@ void worker(void *,wait_result_t) {
     for(;;) {
         unsigned seen=erhaiuart::generation();uint64_t now=erhaiuart::milliseconds();
         if(__atomic_load_n(&sleepWant,__ATOMIC_ACQUIRE)){
+            drainNfcRequest(false);
             if(__atomic_load_n(&sleepDone,__ATOMIC_ACQUIRE)){   // the wake line is the kernel's until the wake
                 erhaiuart::wait(seen,sm8750irq::kLongestWaitMs);continue;
             }
@@ -1090,6 +1174,7 @@ void worker(void *,wait_result_t) {
                 powered=false;senseKnown=false;
             }
             erhaiuart::parkDetect(asleep);
+            drainNfcRequest(false);
             sense.reset(session.online);nextSample=0;
             __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);continue;
         }
@@ -1123,6 +1208,7 @@ void worker(void *,wait_result_t) {
         }
         serviceBle(!powered && !session.online && !session.attach.hardware && !session.hallClosed);
         if(!powered){
+            drainNfcRequest(false);
             if(sense.isIdle()){
                 if(detectArmed && erhaiuart::consumeDetectIrq()){
                     detectArmed=false;
@@ -1189,6 +1275,7 @@ void worker(void *,wait_result_t) {
         syncTouchMode();
         drain();now=erhaiuart::milliseconds();
         if(session.restarted){
+            drainNfcRequest(false);
             session.restarted=false;handshakeAttempted=false;clearControls("waiting for ADSP charger domain");
         }
         if(session.synced && !handshakeAttempted && session.charger.ready){
@@ -1210,9 +1297,13 @@ void worker(void *,wait_result_t) {
             if(session.touchpadPolicy.shouldAutoEnable(session.knownAwake,session.touchpadOnSent)){
                 switchTouchpadOn();counts();
             }
+            drainNfcRequest(erhaiuart::milliseconds()<erhaiwire::silentAt(poweredAt,session.lastRx));
+        } else {
+            drainNfcRequest(false);
         }
         now=erhaiuart::milliseconds();
         if(now>=erhaiwire::silentAt(poweredAt,session.lastRx)){
+            drainNfcRequest(false);
             if(session.online)removeHids();
             setCoverAttached(false);session.touchpadPolicy.onDisconnect();clearControls("disconnected");
             erhaiuart::power(false);session.owner->setProperty("CoverSupplyEnabled",kOSBooleanFalse);
@@ -1248,8 +1339,14 @@ public:
         }
         uint32_t sim=0;
         if(PE_parse_boot_argn("erhai-keyboard-sim",&sim,sizeof(sim)) && sim==1) registerAttachSimSysctl();
+        gNfcReqLock = IOLockAlloc();
+        if(!gNfcReqLock)return false;
         coverSession().owner=this;thread_t t=THREAD_NULL;
-        if(kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){coverSession().owner=nullptr;return false;}
+        if(kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){
+            coverSession().owner=nullptr;
+            IOLockFree(gNfcReqLock);gNfcReqLock=nullptr;
+            return false;
+        }
         thread_deallocate(t);retain();
         static IOPMPowerState states[2]={
             {kIOPMPowerStateVersion1,0,0,0,0,0,0,0,0,0,0,0},
@@ -1261,6 +1358,57 @@ public:
         else PMstop();
         setName(SM8750_KEYBOARD_SERVICE);
         registerService();return true;
+    }
+    IOReturn setProperties(OSObject *properties) override {
+        auto *dict = OSDynamicCast(OSDictionary, properties);
+        if (!dict) return IOService::setProperties(properties);
+        OSObject *enableObj = dict->getObject("CoverNfcEnabled");
+        OSObject *ndefObj = dict->getObject("CoverNfcNdef");
+        if (!enableObj && !ndefObj) return IOService::setProperties(properties);
+        auto *enableBool = OSDynamicCast(OSBoolean, enableObj);
+        auto *ndefData = OSDynamicCast(OSData, ndefObj);
+        erhaiwire::NfcControlRequest req{};
+        req.keyCount = dict->getCount();
+        req.hasEnable = enableObj != nullptr;
+        req.enableIsBool = enableBool != nullptr;
+        req.enableValue = enableBool && enableBool->isTrue();
+        req.hasNdef = ndefObj != nullptr;
+        req.ndefIsData = ndefData != nullptr;
+        if (ndefData) {
+            req.ndefBytes = static_cast<const uint8_t *>(ndefData->getBytesNoCopy());
+            req.ndefLength = ndefData->getLength();
+        }
+        const auto answer = erhaiwire::judgeNfcControl(req, callerPrivilege(current_task()));
+        if (answer == erhaiwire::NfcControlAnswer::NotPrivileged) return kIOReturnNotPrivileged;
+        if (answer == erhaiwire::NfcControlAnswer::BadArgument) return kIOReturnBadArgument;
+        IOLockLock(gNfcReqLock);
+        while (gNfcReq.busy)
+            IOLockSleep(gNfcReqLock, &gNfcReq, THREAD_UNINT);
+        gNfcReq.busy = true;
+        gNfcReq.pending = true;
+        gNfcReq.done = false;
+        gNfcReq.result = kIOReturnOffline;
+        if (answer == erhaiwire::NfcControlAnswer::ApplySwitch) {
+            gNfcReq.kind = NfcKind::Switch;
+            gNfcReq.enable = req.enableValue;
+            gNfcReq.ndefLength = 0;
+        } else {
+            gNfcReq.kind = NfcKind::Write;
+            gNfcReq.enable = true;
+            gNfcReq.ndefLength = unsigned(req.ndefLength);
+            memcpy(gNfcReq.ndef, req.ndefBytes, req.ndefLength);
+        }
+        IOLockUnlock(gNfcReqLock);
+        erhaiuart::notify();
+        IOLockLock(gNfcReqLock);
+        while (!gNfcReq.done)
+            IOLockSleep(gNfcReqLock, &gNfcReq, THREAD_UNINT);
+        const IOReturn rc = gNfcReq.result;
+        gNfcReq.busy = false;
+        gNfcReq.done = false;
+        IOLockWakeup(gNfcReqLock, &gNfcReq, false);
+        IOLockUnlock(gNfcReqLock);
+        return rc;
     }
     IOReturn setPowerState(unsigned long state,IOService *) override {
         if(state==0){

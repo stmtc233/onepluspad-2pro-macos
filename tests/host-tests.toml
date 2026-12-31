@@ -74,6 +74,11 @@ paths = ["drivers/board/erhai/keyboard/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/touchpad-wire.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "keyboard-nfc"
+paths = ["drivers/board/erhai/keyboard/", "drivers/common/privilege/", "userland/cover-nfc/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/privilege/tests/host drivers/board/erhai/keyboard/tests/nfc.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "touch-stylus"
 paths = ["drivers/board/erhai/touch/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/touch/tests/stylus.cpp -o $OUT/t && $OUT/t"
