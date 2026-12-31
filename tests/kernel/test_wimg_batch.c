@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define WIMG_CHUNK_PAGES        128U
 #define WIMG_CACHE_CHUNK_PAGES  64U
@@ -435,6 +436,320 @@ test_upl_purgeable_fast_path(void)
 	assert(r.fast_path_possible && !r.memq_walk && !r.fast_path_full_commit);
 }
 
+struct bidir_page {
+	struct bidir_page *next;
+	struct bidir_page *prev;
+	struct bidir_page *pq_next;
+	struct bidir_page *pq_prev;
+	uint64_t offset;
+	uint16_t wire_count;
+	uint8_t q_state;
+	bool absent;
+	bool busy;
+	bool reference;
+	bool no_cache;
+	bool pmapped;
+	bool hw_referenced;
+	unsigned wakeups;
+	unsigned traversals;
+	unsigned processed;
+};
+
+enum {
+	Q_NOT_ON_Q = 0,
+	Q_ACTIVE = 1,
+	Q_INACTIVE_INTERNAL = 2,
+	Q_THROTTLED = 3,
+	Q_COMPRESSOR = 4,
+	Q_WIRED = 5,
+	Q_IOPL_WIRED = 6,
+};
+
+struct bidir_state {
+	struct bidir_page *first_local;
+	struct bidir_page *last_local;
+	int unwired_count;
+	int local_queue_count;
+	uint32_t cleared_bits;
+	bool full_commit;
+	unsigned wakeups;
+	uint64_t bitmap[8]; /* up to 512 pages */
+};
+
+static bool
+bmap_test(const uint64_t *bm, unsigned idx)
+{
+	return ((bm[idx >> 6] >> (idx & 63U)) & 1ULL) != 0;
+}
+
+static void
+bmap_clear(uint64_t *bm, unsigned idx)
+{
+	bm[idx >> 6] &= ~(1ULL << (idx & 63U));
+}
+
+static void
+bmap_set(uint64_t *bm, unsigned idx)
+{
+	bm[idx >> 6] |= (1ULL << (idx & 63U));
+}
+
+static void
+bidir_process_one(
+	struct bidir_state *st,
+	struct bidir_page *m,
+	uint32_t commit_pages,
+	uint8_t target_q_state,
+	bool inactivate)
+{
+	m->traversals++;
+	unsigned pg_num = (unsigned)(m->offset / HOST_PAGE_SIZE);
+	if (pg_num >= commit_pages || !bmap_test(st->bitmap, pg_num)) {
+		return;
+	}
+	bmap_clear(st->bitmap, pg_num);
+	st->cleared_bits++;
+	m->processed++;
+
+	if (m->q_state == Q_COMPRESSOR) {
+		assert(m->busy);
+		m->busy = false;
+		m->wakeups++;
+		st->wakeups++;
+		return;
+	}
+	if (m->absent) {
+		assert(m->q_state == Q_NOT_ON_Q && m->wire_count == 0 && m->busy);
+		m->absent = false;
+		m->busy = false;
+		m->wakeups++;
+		st->wakeups++;
+	} else {
+		assert(m->wire_count > 0);
+		assert(m->q_state == Q_WIRED || m->q_state == Q_IOPL_WIRED);
+		m->wire_count--;
+		if (m->wire_count != 0) {
+			return;
+		}
+		m->q_state = Q_NOT_ON_Q;
+		st->unwired_count++;
+	}
+
+	assert(m->pq_next == NULL && m->pq_prev == NULL);
+	if (st->last_local == NULL) {
+		assert(st->first_local == NULL);
+		st->last_local = m;
+		st->first_local = m;
+	} else {
+		m->pq_next = st->first_local;
+		st->first_local->pq_prev = m;
+		st->first_local = m;
+	}
+	if (inactivate) {
+		m->reference = false;
+		m->no_cache = false;
+		if (m->pmapped) {
+			m->hw_referenced = false;
+		}
+	}
+	st->local_queue_count++;
+	m->q_state = target_q_state;
+}
+
+/* Independent reference oracle (does not share implementation with bidir_process_one). */
+static void
+reference_commit_range(
+	struct bidir_state *sr,
+	struct bidir_page *sentinel,
+	uint32_t commit_pages,
+	uint32_t upl_pages,
+	uint8_t target_q_state,
+	bool inactivate)
+{
+	assert(commit_pages <= upl_pages);
+	for (struct bidir_page *cur = sentinel->next; cur != sentinel; cur = cur->next) {
+		cur->traversals++;
+		uint64_t pg = cur->offset / HOST_PAGE_SIZE;
+		if (pg >= commit_pages) {
+			continue;
+		}
+		if (!((sr->bitmap[pg >> 6] >> (pg & 63U)) & 1ULL)) {
+			continue;
+		}
+		sr->bitmap[pg >> 6] &= ~(1ULL << (pg & 63U));
+		sr->cleared_bits++;
+		cur->processed++;
+
+		if (cur->q_state == Q_COMPRESSOR) {
+			assert(cur->busy);
+			cur->busy = false;
+			cur->wakeups++;
+			sr->wakeups++;
+			continue;
+		}
+		if (cur->absent) {
+			assert(cur->q_state == Q_NOT_ON_Q && cur->wire_count == 0 && cur->busy);
+			cur->absent = false;
+			cur->busy = false;
+			cur->wakeups++;
+			sr->wakeups++;
+		} else {
+			assert(cur->wire_count > 0 && (cur->q_state == Q_WIRED || cur->q_state == Q_IOPL_WIRED));
+			cur->wire_count--;
+			if (cur->wire_count > 0) {
+				continue;
+			}
+			cur->q_state = Q_NOT_ON_Q;
+			sr->unwired_count++;
+		}
+		if (inactivate) {
+			cur->reference = false;
+			cur->no_cache = false;
+			if (cur->pmapped) {
+				cur->hw_referenced = false;
+			}
+		}
+		assert(cur->pq_next == NULL && cur->pq_prev == NULL);
+		if (sr->first_local == NULL) {
+			sr->first_local = cur;
+			sr->last_local = cur;
+		} else {
+			cur->pq_next = sr->first_local;
+			sr->first_local->pq_prev = cur;
+			sr->first_local = cur;
+		}
+		sr->local_queue_count++;
+		cur->q_state = target_q_state;
+	}
+	sr->full_commit = (sr->cleared_bits == upl_pages);
+}
+
+static void
+test_upl_bidir_fast_path(void)
+{
+	const unsigned sizes[] = { 0, 1, 2, 3, 4, 5, 6, 7, 63, 64, 65, 127, 128, 129, 257 };
+	const uint8_t targets[] = { Q_ACTIVE, Q_INACTIVE_INTERNAL, Q_THROTTLED };
+
+	for (unsigned si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+		unsigned n = sizes[si];
+		for (unsigned ti = 0; ti < sizeof(targets) / sizeof(targets[0]); ti++) {
+			uint8_t target_q = targets[ti];
+			for (int mode = 0; mode < 4; mode++) {
+				/* mode 0: full commit, mode 1: partial bitmap/range, mode 2: all bitmap clear, mode 3: shuffled offsets + out-of-range */
+				struct bidir_page sf_head = { 0 }, sr_head = { 0 };
+				struct bidir_page pf[257], pr[257];
+				memset(pf, 0, sizeof(pf));
+				memset(pr, 0, sizeof(pr));
+				sf_head.next = sf_head.prev = &sf_head;
+				sr_head.next = sr_head.prev = &sr_head;
+				struct bidir_state sf = { 0 }, sr = { 0 };
+				uint32_t upl_pages = (mode == 3) ? (n + 4U) : (n > 0 ? n : 1U);
+				uint32_t commit_pages = (mode == 1 && n > 1) ? (n - 1U) : (mode == 3 && n > 2) ? n : upl_pages;
+
+				for (unsigned i = 0; i < n; i++) {
+					unsigned off_idx = i;
+					if (mode == 3) {
+						off_idx = n - 1U - i; /* reversed order bijection for every n */
+						if (i == n - 1U && n > 2U) {
+							off_idx = n + 2U; /* resident page outside commit_pages */
+						}
+					}
+					pf[i].offset = (uint64_t)off_idx * HOST_PAGE_SIZE;
+					pf[i].reference = true;
+					pf[i].no_cache = true;
+					pf[i].pmapped = (i % 3 == 0);
+					pf[i].hw_referenced = pf[i].pmapped;
+					if (i % 13 == 1 && n >= 5) {
+						pf[i].wire_count = (i % 26 == 1) ? 3 : 2;
+						pf[i].q_state = (i & 1) ? Q_IOPL_WIRED : Q_WIRED;
+					} else if (i % 17 == 2 && n >= 5) {
+						pf[i].absent = true;
+						pf[i].busy = true;
+						pf[i].q_state = Q_NOT_ON_Q;
+					} else if (i % 19 == 3 && n >= 5) {
+						pf[i].q_state = Q_COMPRESSOR;
+						pf[i].busy = true;
+					} else {
+						pf[i].wire_count = 1;
+						pf[i].q_state = (i & 1) ? Q_IOPL_WIRED : Q_WIRED;
+					}
+					if (mode == 0 || (mode == 1 && i % 11 != 5) || (mode == 3 && off_idx < commit_pages)) {
+						bmap_set(sf.bitmap, off_idx);
+					}
+					/* Link into circular sentinel queue */
+					pf[i].next = &sf_head;
+					pf[i].prev = sf_head.prev;
+					sf_head.prev->next = &pf[i];
+					sf_head.prev = &pf[i];
+
+					pr[i] = pf[i];
+					pr[i].next = &sr_head;
+					pr[i].prev = sr_head.prev;
+					sr_head.prev->next = &pr[i];
+					sr_head.prev = &pr[i];
+				}
+				memcpy(sr.bitmap, sf.bitmap, sizeof(sf.bitmap));
+
+				bool inactivate = (target_q == Q_INACTIVE_INTERNAL) || (target_q == Q_THROTTLED && (mode & 1));
+				if (n > 0) {
+					/* Bidirectional 2x MLP walk on circular sentinel queue */
+					struct bidir_page *fwd = sf_head.next;
+					struct bidir_page *bwd = sf_head.prev;
+					while (fwd != &sf_head) {
+						bool single = (fwd == bwd);
+						struct bidir_page *nf = fwd->next;
+						struct bidir_page *nb = single ? NULL : bwd->prev;
+						bidir_process_one(&sf, fwd, commit_pages, target_q, inactivate);
+						if (!single) {
+							bidir_process_one(&sf, bwd, commit_pages, target_q, inactivate);
+						}
+						if (single || nf == bwd || nf == &sf_head || nb == &sf_head) {
+							break;
+						}
+						fwd = nf;
+						bwd = nb;
+					}
+				}
+				sf.full_commit = (sf.cleared_bits == upl_pages);
+
+				reference_commit_range(&sr, &sr_head, commit_pages, upl_pages, target_q, inactivate);
+
+				assert(sf.unwired_count == sr.unwired_count);
+				assert(sf.local_queue_count == sr.local_queue_count);
+				assert(sf.cleared_bits == sr.cleared_bits);
+				assert(sf.full_commit == sr.full_commit);
+				assert(sf.wakeups == sr.wakeups);
+				assert(memcmp(sf.bitmap, sr.bitmap, sizeof(sf.bitmap)) == 0);
+				for (unsigned i = 0; i < n; i++) {
+					assert(pf[i].traversals == 1 && pr[i].traversals == 1);
+					assert(pf[i].processed == pr[i].processed);
+					assert(pf[i].wire_count == pr[i].wire_count);
+					assert(pf[i].q_state == pr[i].q_state);
+					assert(pf[i].absent == pr[i].absent);
+					assert(pf[i].busy == pr[i].busy);
+					assert(pf[i].reference == pr[i].reference);
+					assert(pf[i].no_cache == pr[i].no_cache);
+					assert(pf[i].hw_referenced == pr[i].hw_referenced);
+					assert(pf[i].wakeups == pr[i].wakeups);
+					if (pf[i].processed && inactivate && pf[i].q_state == target_q) {
+						assert(!pf[i].reference && !pf[i].no_cache && !pf[i].hw_referenced);
+					}
+				}
+				int walked_q = 0;
+				for (struct bidir_page *q = sf.first_local; q != NULL; q = q->pq_next) {
+					walked_q++;
+					if (q->pq_next == NULL) {
+						assert(q == sf.last_local);
+					} else {
+						assert(q->pq_next->pq_prev == q);
+					}
+				}
+				assert(walked_q == sf.local_queue_count);
+			}
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -443,5 +758,6 @@ main(void)
 	test_pass2_tlbi();
 	test_pass3_cache_chunks();
 	test_upl_purgeable_fast_path();
+	test_upl_bidir_fast_path();
 	return 0;
 }

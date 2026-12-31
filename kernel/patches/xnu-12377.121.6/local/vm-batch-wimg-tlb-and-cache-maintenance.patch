@@ -513,10 +513,95 @@ index c7e1188..3718b6a 100644
   * Mark a pmap as being dedicated to use for a commpage mapping.
   * The pmap itself will never be activated on a CPU; its mappings will
 diff --git a/osfmk/vm/vm_upl.c b/osfmk/vm/vm_upl.c
-index 67237fe..15c1faa 100644
+index 67237fe..ca2bb5d 100644
 --- a/osfmk/vm/vm_upl.c
 +++ b/osfmk/vm/vm_upl.c
-@@ -624,6 +624,7 @@ upl_commit_range(
+@@ -592,6 +592,84 @@ upl_abort(
+ 	return upl_abort_range(upl, 0, upl->u_size, error, &empty);
+ }
+ 
++#if !HAS_MTE
++static inline void
++upl_commit_fast_lite_page(
++	vm_object_t  shadow_object,
++	upl_t        upl,
++	vm_page_t    m,
++	uint32_t     commit_pages,
++	uint8_t      target_q_state,
++	bool         inactivate,
++	vm_page_t   *first_local,
++	vm_page_t   *last_local,
++	int         *unwired_count,
++	int         *local_queue_count,
++	uint32_t    *cleared_bits)
++{
++	const vm_object_offset_t off = m->vmp_offset;
++	const unsigned int pg_num = (unsigned int)(off / PAGE_SIZE);
++	assert(pg_num == off / PAGE_SIZE);
++
++	if (__improbable(pg_num >= commit_pages || !bitmap_test(upl->lite_list, pg_num))) {
++		return;
++	}
++	bitmap_clear(upl->lite_list, pg_num);
++	(*cleared_bits)++;
++
++	assert(VM_PAGE_OBJECT(m) == shadow_object);
++
++	if (__improbable(m->vmp_q_state == VM_PAGE_USED_BY_COMPRESSOR)) {
++		assert(m->vmp_busy);
++		m->vmp_busy = FALSE;
++		vm_page_wakeup(shadow_object, m);
++		return;
++	}
++
++	if (__improbable(m->vmp_absent)) {
++		assert(m->vmp_q_state == VM_PAGE_NOT_ON_Q);
++		assert(m->vmp_wire_count == 0);
++		assert(m->vmp_busy);
++
++		m->vmp_absent = FALSE;
++		m->vmp_busy = FALSE;
++		vm_page_wakeup(shadow_object, m);
++	} else {
++		if (__improbable(m->vmp_wire_count == 0)) {
++			panic("wire_count == 0, m = %p, obj = %p", m, shadow_object);
++		}
++		assert(VM_PAGE_WIRED(m));
++		m->vmp_wire_count--;
++		if (m->vmp_wire_count != 0) {
++			return;
++		}
++		m->vmp_q_state = VM_PAGE_NOT_ON_Q;
++		(*unwired_count)++;
++	}
++
++	assert(m->vmp_pageq.next == 0 && m->vmp_pageq.prev == 0);
++	if (*last_local == VM_PAGE_NULL) {
++		assert(*first_local == VM_PAGE_NULL);
++		*last_local = m;
++		*first_local = m;
++	} else {
++		assert(*first_local != VM_PAGE_NULL);
++		m->vmp_pageq.next = VM_PAGE_CONVERT_TO_QUEUE_ENTRY(*first_local);
++		(*first_local)->vmp_pageq.prev = VM_PAGE_CONVERT_TO_QUEUE_ENTRY(m);
++		*first_local = m;
++	}
++	if (inactivate) {
++		m->vmp_reference = FALSE;
++		m->vmp_no_cache = FALSE;
++		if (m->vmp_pmapped) {
++			pmap_clear_refmod(VM_PAGE_GET_PHYS_PAGE(m), VM_MEM_REFERENCED);
++		}
++	}
++	(*local_queue_count)++;
++	m->vmp_q_state = target_q_state;
++}
++#endif /* !HAS_MTE */
++
+ kern_return_t
+ upl_commit_range(
+ 	upl_t                   upl,
+@@ -624,6 +702,7 @@ upl_commit_range(
  	vm_page_t               nxt_page = VM_PAGE_NULL;
  	int                     fast_path_possible = 0;
  	int                     fast_path_full_commit = 0;
@@ -524,7 +609,7 @@ index 67237fe..15c1faa 100644
  	int                     throttle_page = 0;
  	int                     unwired_count = 0;
  	int                     local_queue_count = 0;
-@@ -784,19 +785,36 @@ process_upl_to_commit:
+@@ -784,19 +863,37 @@ process_upl_to_commit:
  	if ((upl->flags & UPL_IO_WIRE) &&
  	    !(flags & UPL_COMMIT_FREE_ABSENT) &&
  	    !isVectorUPL &&
@@ -539,6 +624,7 @@ index 67237fe..15c1faa 100644
 +		    shadow_object->internal &&
 +		    (upl->flags & UPL_LITE) &&
 +		    !(upl->flags & (UPL_KERNEL_OBJECT | UPL_SHADOWED)) &&
++		    !shadow_object->named &&
 +		    offset == 0 &&
 +		    upl->u_offset == 0 &&
 +		    shadow_object->paging_offset == 0 &&
@@ -567,7 +653,78 @@ index 67237fe..15c1faa 100644
  				throttle_page = 1;
  			}
  		}
-@@ -821,7 +839,15 @@ process_upl_to_commit:
+@@ -808,6 +905,70 @@ process_upl_to_commit:
+ 	obj_end = obj_start + xfer_size;
+ 	obj_start = vm_object_trunc_page(obj_start);
+ 	obj_end = vm_object_round_page(obj_end);
++
++#if !HAS_MTE
++	const bool bidir_fast_lite =
++	    memq_walk &&
++	    fast_path_possible &&
++	    page_list == NULL &&
++	    !(upl->flags & (UPL_ACCESS_BLOCKED | UPL_DEVICE_MEMORY)) &&
++	    !(flags & (UPL_COMMIT_SET_DIRTY | UPL_COMMIT_CLEAR_DIRTY |
++	        UPL_COMMIT_CS_VALIDATED | UPL_COMMIT_WRITTEN_BY_KERNEL));
++
++	if (bidir_fast_lite) {
++		const uint32_t commit_pages = (uint32_t)atop_64(obj_end - obj_start);
++		const uint32_t upl_pages = (uint32_t)atop(upl_adjusted_size(upl, PAGE_MASK));
++		assert(commit_pages <= upl_pages);
++		const bool inactivate = (flags & UPL_COMMIT_INACTIVATE) != 0;
++		const uint8_t target_q_state = throttle_page ? VM_PAGE_ON_THROTTLED_Q :
++		    inactivate ? VM_PAGE_ON_INACTIVE_INTERNAL_Q :
++		    VM_PAGE_ON_ACTIVE_Q;
++		uint32_t cleared_bits = 0;
++
++		vm_page_t fwd = (vm_page_t)vm_page_queue_first(&shadow_object->memq);
++		vm_page_t bwd = (vm_page_t)vm_page_queue_last(&shadow_object->memq);
++
++		while (fwd != VM_PAGE_NULL &&
++		    !vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)fwd)) {
++			const bool single = (fwd == bwd);
++			vm_page_t next_fwd = (vm_page_t)vm_page_queue_next(&fwd->vmp_listq);
++			vm_page_t next_bwd = single ? VM_PAGE_NULL :
++			    (vm_page_t)vm_page_queue_prev(&bwd->vmp_listq);
++
++			if (!single && next_fwd != bwd &&
++			    !vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)next_fwd) &&
++			    !vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)next_bwd)) {
++				__builtin_prefetch(next_fwd, 1, 0);
++				__builtin_prefetch(next_bwd, 1, 0);
++				if (sizeof(*next_fwd) > 64) {
++					__builtin_prefetch((const char *)next_fwd + 64, 1, 0);
++					__builtin_prefetch((const char *)next_bwd + 64, 1, 0);
++				}
++			}
++
++			upl_commit_fast_lite_page(shadow_object, upl, fwd, commit_pages,
++			    target_q_state, inactivate, &first_local, &last_local,
++			    &unwired_count, &local_queue_count, &cleared_bits);
++			if (!single) {
++				upl_commit_fast_lite_page(shadow_object, upl, bwd, commit_pages,
++				    target_q_state, inactivate, &first_local, &last_local,
++				    &unwired_count, &local_queue_count, &cleared_bits);
++			}
++
++			if (single || next_fwd == bwd ||
++			    vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)next_fwd) ||
++			    vm_page_queue_end(&shadow_object->memq, (vm_page_queue_entry_t)next_bwd)) {
++				break;
++			}
++			fwd = next_fwd;
++			bwd = next_bwd;
++		}
++
++		fast_path_full_commit = (cleared_bits == upl_pages);
++		goto skip_generic_commit_loop;
++	}
++#endif /* !HAS_MTE */
++
+ 	for (obj_offset = obj_start;
+ 	    obj_offset < obj_end;
+ 	    obj_offset += PAGE_SIZE) {
+@@ -821,7 +982,15 @@ process_upl_to_commit:
  		if (upl->flags & UPL_LITE) {
  			unsigned int    pg_num;
  
@@ -584,7 +741,7 @@ index 67237fe..15c1faa 100644
  				m = nxt_page;
  				nxt_page = (vm_page_t)vm_page_queue_next(&nxt_page->vmp_listq);
  				target_offset = m->vmp_offset;
-@@ -832,7 +858,7 @@ process_upl_to_commit:
+@@ -832,7 +1001,7 @@ process_upl_to_commit:
  			if (bitmap_test(upl->lite_list, pg_num)) {
  				bitmap_clear(upl->lite_list, pg_num);
  
@@ -593,7 +750,7 @@ index 67237fe..15c1faa 100644
  					m = vm_page_lookup(shadow_object, obj_offset);
  				}
  			} else {
-@@ -920,8 +946,6 @@ process_upl_to_commit:
+@@ -920,8 +1089,6 @@ process_upl_to_commit:
  				dwp->dw_mask |= (DW_clear_busy | DW_PAGE_WAKEUP);
  			}
  			if (fast_path_possible) {
@@ -602,16 +759,34 @@ index 67237fe..15c1faa 100644
  				if (m->vmp_absent) {
  					assert(m->vmp_q_state == VM_PAGE_NOT_ON_Q);
  					assert(m->vmp_wire_count == 0);
-@@ -1243,8 +1267,6 @@ commit_next_page:
+@@ -969,6 +1136,13 @@ process_upl_to_commit:
+ 					}
+ 					local_queue_count++;
+ 
++					if (flags & UPL_COMMIT_INACTIVATE) {
++						m->vmp_reference = FALSE;
++						m->vmp_no_cache = FALSE;
++						if (m->vmp_pmapped) {
++							clear_refmod |= VM_MEM_REFERENCED;
++						}
++					}
+ 					if (throttle_page) {
+ 						m->vmp_q_state = VM_PAGE_ON_THROTTLED_Q;
+ 					} else {
+@@ -1242,9 +1416,10 @@ commit_next_page:
+ 		dw_count = 0;
  	}
  
++#if !HAS_MTE
++skip_generic_commit_loop:
++#endif /* !HAS_MTE */
  	if (fast_path_possible) {
 -		assert(shadow_object->purgable != VM_PURGABLE_VOLATILE);
 -		assert(shadow_object->purgable != VM_PURGABLE_EMPTY);
  
  		if (local_queue_count || unwired_count) {
  			if (local_queue_count) {
-@@ -1309,6 +1331,23 @@ commit_next_page:
+@@ -1309,6 +1484,23 @@ commit_next_page:
  			}
  			if (unwired_count) {
  				vm_page_wire_count -= unwired_count;
