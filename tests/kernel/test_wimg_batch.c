@@ -96,10 +96,10 @@ fake_phystokv(uint64_t pa)
 }
 
 static void
-run_pass2_tlbi(const uint32_t *pns, unsigned page_cnt, bool pte_physmap,
-    bool pvh_needed, bool non_native_needed, struct tlb_log *log)
+run_pass2_tlbi(const uint32_t *pns, unsigned page_cnt, unsigned tlb_flush_pages,
+    bool pte_physmap, bool pvh_needed, bool non_native_needed, struct tlb_log *log)
 {
-	if (!non_native_needed && page_cnt > WIMG_FULL_TLBI_PAGES) {
+	if (!non_native_needed && tlb_flush_pages > WIMG_FULL_TLBI_PAGES) {
 		log->full_flushes++;
 		return;
 	}
@@ -144,7 +144,11 @@ run_pass3_cache(unsigned page_cnt, bool has_cache_dispatch, struct cache_log *lo
 	unsigned i = 0;
 
 	while (i < page_cnt) {
+		log->preempt_depth++;
+		assert(log->preempt_depth > 0);
 		if (has_cache_dispatch) {
+			log->preempt_depth--;
+			assert(log->preempt_depth == 0);
 			log->fallback_calls++;
 			log->dmb_count++;
 			log->dsb_count++;
@@ -156,7 +160,6 @@ run_pass3_cache(unsigned page_cnt, bool has_cache_dispatch, struct cache_log *lo
 		if (end > page_cnt) {
 			end = page_cnt;
 		}
-		log->preempt_depth++;
 		log->dmb_count++;
 		while (i < end) {
 			log->pages_flushed++;
@@ -164,6 +167,7 @@ run_pass3_cache(unsigned page_cnt, bool has_cache_dispatch, struct cache_log *lo
 		}
 		log->dsb_count++;
 		log->preempt_depth--;
+		assert(log->preempt_depth == 0);
 	}
 }
 
@@ -206,30 +210,35 @@ test_pass2_tlbi(void)
 	for (unsigned i = 0; i < 260; i++) {
 		pns[i] = 100 + i;
 	}
-	/* On !__ARM_PTE_PHYSMAP__ with native user mappings (e.g. IOSurfaceLock), >256 pages takes one full TLBI. */
+	/* On !__ARM_PTE_PHYSMAP__ with native user mappings (e.g. IOSurfaceLock), >256 changed mapped pages takes one full TLBI. */
 	struct tlb_log l_native_user = { 0 };
-	run_pass2_tlbi(pns, 257, false, true, false, &l_native_user);
+	run_pass2_tlbi(pns, 257, 257, false, true, false, &l_native_user);
 	assert(l_native_user.full_flushes == 1 && l_native_user.range_flushes == 0 && l_native_user.per_page_flushes == 0);
+
+	/* Large batch (>256 total pages) with few changed mapped pages (<=256) must NOT issue a system-wide full TLBI. */
+	struct tlb_log l_few_changed = { 0 };
+	run_pass2_tlbi(pns, 257, 8, false, true, false, &l_few_changed);
+	assert(l_few_changed.full_flushes == 0 && l_few_changed.per_page_flushes == 257);
 
 	/* Non-native pt_ops mappings (stage-2 guest pmap) must fall back to per-page pvh walks. */
 	struct tlb_log l_non_native = { 0 };
-	run_pass2_tlbi(pns, 257, false, true, true, &l_non_native);
+	run_pass2_tlbi(pns, 257, 257, false, true, true, &l_non_native);
 	assert(l_non_native.full_flushes == 0 && l_non_native.range_flushes == 0 && l_non_native.per_page_flushes == 257);
 
 	/* With __ARM_PTE_PHYSMAP__ and <=256 physmap-only pages, coalesce contiguous PA+KVA runs. */
 	struct tlb_log l_coalesce = { 0 };
-	run_pass2_tlbi(pns, 256, true, false, false, &l_coalesce);
+	run_pass2_tlbi(pns, 256, 256, true, false, false, &l_coalesce);
 	assert(l_coalesce.full_flushes == 0 && l_coalesce.range_flushes == 1 && l_coalesce.range_pages == 256);
 
 	/* On !__ARM_PTE_PHYSMAP__ with <=256 pages, fall back to per-page walk. */
 	struct tlb_log l_small = { 0 };
-	run_pass2_tlbi(pns, 256, false, false, false, &l_small);
+	run_pass2_tlbi(pns, 256, 256, false, false, false, &l_small);
 	assert(l_small.full_flushes == 0 && l_small.range_flushes == 0 && l_small.per_page_flushes == 256);
 
 	/* Gap in PA and aperture jump at 1 GiB (page 0x40000) must split runs. */
 	const uint32_t split_pns[] = { 10, 11, 13, 0x3fffe, 0x3ffff, 0x40000, 0x40001 };
 	struct tlb_log l_split = { 0 };
-	run_pass2_tlbi(split_pns, 7, true, false, false, &l_split);
+	run_pass2_tlbi(split_pns, 7, 7, true, false, false, &l_split);
 	assert(l_split.range_flushes == 4 && l_split.range_pages == 7);
 }
 
@@ -282,30 +291,52 @@ struct upl_sim_result {
 	int64_t ledger_footprint_delta;
 };
 
+struct upl_sim_args {
+	int purgable;
+	bool internal;
+	bool lite;
+	bool kernel_object;
+	bool shadowed;
+	bool is_vector;
+	bool free_absent;
+	uint64_t offset;
+	uint64_t u_offset;
+	uint64_t paging_offset;
+	uint64_t resident_pages;
+	uint64_t commit_pages;
+	uint64_t object_pages;
+	bool has_page_list;
+};
+
 static void
-run_upl_commit_sim(int purgable, bool internal, bool lite, bool shadowed,
-    uint64_t resident_pages, uint64_t object_pages, bool has_page_list,
-    struct upl_sim_result *out)
+run_upl_commit_sim(const struct upl_sim_args *a, struct upl_sim_result *out)
 {
 	*out = (struct upl_sim_result){ 0 };
-	if (resident_pages == 0) {
+	if (a->free_absent || a->is_vector || a->resident_pages == 0) {
 		return;
 	}
-	bool pv = (purgable == PURGE_VOLATILE);
-	bool pe = (purgable == PURGE_EMPTY);
+	bool pv = (a->purgable == PURGE_VOLATILE);
+	bool pe = (a->purgable == PURGE_EMPTY);
+	bool full_internal_lite =
+	    a->internal && a->lite && !a->kernel_object && !a->shadowed &&
+	    a->offset == 0 && a->u_offset == 0 && a->paging_offset == 0 &&
+	    a->commit_pages == a->object_pages;
+	if ((pv || pe) && !full_internal_lite) {
+		return;
+	}
 	out->inactivate = pe;
-	if (internal && lite && !shadowed) {
+	if (full_internal_lite) {
 		out->memq_walk = true;
-		if (!pv && !pe && resident_pages == object_pages) {
+		if (!pv && !pe && a->resident_pages == a->object_pages) {
 			out->fast_path_full_commit = true;
 		}
 	}
 	out->fast_path_possible = true;
 	unsigned unwired = 0;
 	if (out->memq_walk) {
-		for (uint64_t i = 0; i < object_pages; i++) {
-			if (i >= resident_pages) {
-				if (!has_page_list) {
+		for (uint64_t i = 0; i < a->object_pages; i++) {
+			if (i >= a->resident_pages) {
+				if (!a->has_page_list) {
 					break;
 				}
 				continue;
@@ -319,7 +350,7 @@ run_upl_commit_sim(int purgable, bool internal, bool lite, bool shadowed,
 			out->purgeable_delta += (int64_t)unwired;
 			out->purgeable_wired_delta -= (int64_t)unwired;
 		}
-		if (internal && (pv || pe)) {
+		if (a->internal && (pv || pe)) {
 			int64_t bytes = (int64_t)((uint64_t)unwired * HOST_PAGE_SIZE);
 			out->ledger_volatile_delta += bytes;
 			out->ledger_nonvolatile_delta -= bytes;
@@ -347,9 +378,17 @@ static void
 test_upl_purgeable_fast_path(void)
 {
 	struct upl_sim_result r;
+	const struct upl_sim_args base = {
+		.purgable = PURGE_VOLATILE,
+		.internal = true,
+		.lite = true,
+		.resident_pages = 16,
+		.commit_pages = 16,
+		.object_pages = 16,
+	};
 
 	/* VOLATILE full internal UPL_LITE: memq walk, no full_commit shortcut, exact counter+ledger deltas. */
-	run_upl_commit_sim(PURGE_VOLATILE, true, true, false, 16, 16, false, &r);
+	run_upl_commit_sim(&base, &r);
 	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && !r.inactivate);
 	assert(r.walked == 16 && r.purgeable_delta == 16 && r.purgeable_wired_delta == -16);
 	assert(r.ledger_volatile_delta == (int64_t)(16 * HOST_PAGE_SIZE));
@@ -357,7 +396,10 @@ test_upl_purgeable_fast_path(void)
 	assert(r.ledger_footprint_delta == -(int64_t)(16 * HOST_PAGE_SIZE));
 
 	/* EMPTY sparse internal UPL_LITE: early break at resident_pages, inactivate, ledger delta, no purgeable_count change. */
-	run_upl_commit_sim(PURGE_EMPTY, true, true, false, 5, 16, false, &r);
+	struct upl_sim_args a = base;
+	a.purgable = PURGE_EMPTY;
+	a.resident_pages = 5;
+	run_upl_commit_sim(&a, &r);
 	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && r.inactivate);
 	assert(r.walked == 5 && r.purgeable_delta == 0 && r.purgeable_wired_delta == 0);
 	assert(r.ledger_volatile_delta == (int64_t)(5 * HOST_PAGE_SIZE));
@@ -365,16 +407,31 @@ test_upl_purgeable_fast_path(void)
 	assert(r.ledger_footprint_delta == -(int64_t)(5 * HOST_PAGE_SIZE));
 
 	/* NONVOLATILE full internal UPL_LITE keeps fast_path_full_commit. */
-	run_upl_commit_sim(PURGE_NONVOLATILE, true, true, false, 16, 16, false, &r);
+	a = base;
+	a.purgable = PURGE_NONVOLATILE;
+	run_upl_commit_sim(&a, &r);
 	assert(r.fast_path_possible && r.memq_walk && r.fast_path_full_commit && !r.inactivate);
 	assert(r.walked == 16 && r.ledger_volatile_delta == 0 && r.purgeable_delta == 0);
 
 	/* NONVOLATILE sparse internal UPL_LITE disables fast_path_full_commit. */
-	run_upl_commit_sim(PURGE_NONVOLATILE, true, true, false, 8, 16, false, &r);
+	a.resident_pages = 8;
+	run_upl_commit_sim(&a, &r);
 	assert(r.fast_path_possible && r.memq_walk && !r.fast_path_full_commit && r.walked == 8);
 
-	/* Shadowed UPL disables memq_walk. */
-	run_upl_commit_sim(PURGE_VOLATILE, true, true, true, 16, 16, false, &r);
+	/* Every full_internal_lite exclusion must block VOLATILE/EMPTY from fast_path_possible. */
+	a = base; a.shadowed = true; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.lite = false; a.purgable = PURGE_EMPTY; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.kernel_object = true; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.offset = HOST_PAGE_SIZE; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.u_offset = HOST_PAGE_SIZE; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.paging_offset = HOST_PAGE_SIZE; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.commit_pages = 8; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.free_absent = true; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+	a = base; a.is_vector = true; run_upl_commit_sim(&a, &r); assert(!r.fast_path_possible);
+
+	/* Shadowed non-purgeable UPL retains upstream fast_path_possible without memq_walk. */
+	a = base; a.purgable = PURGE_NONVOLATILE; a.shadowed = true;
+	run_upl_commit_sim(&a, &r);
 	assert(r.fast_path_possible && !r.memq_walk && !r.fast_path_full_commit);
 }
 

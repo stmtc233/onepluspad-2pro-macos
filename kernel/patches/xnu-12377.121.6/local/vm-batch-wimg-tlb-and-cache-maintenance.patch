@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dev <dev@local>
-Date: Thu, 31 Dec 2026 12:35:00 +0800
+Date: Thu, 31 Dec 2026 13:15:00 +0800
 Subject: [PATCH] vm: batch WIMG TLB, cache maintenance, and purgeable UPL commit
 
 On 4 KiB non-coherent arm64 without PPL (__ARM_PTE_PHYSMAP__ == 0),
@@ -15,25 +15,31 @@ IOSurface prepare and release hit four VM/pmap bottlenecks:
    latency on random per-page cache-attribute updates.
 
 2. Pass 2 acquired pvh_lock and issued per-page TLBI even for large
-   batches whose mappings are all native EL1&0 page tables. Track
-   non_native_tlb_flush_needed in Pass 1 and issue one flush_mmu_tlb_async()
-   above 256 pages (matching ARM64_FULL_TLB_FLUSH_THRESHOLD) on both
-   __ARM_PTE_PHYSMAP__ and !__ARM_PTE_PHYSMAP__; keep pvh_tlb_flush_needed
-   coalescing on __ARM_PTE_PHYSMAP__ for <= 256 pages, and fall back to
-   per-page pvh walks when non-native pt_ops mappings are present.
+   batches whose mappings are all native EL1&0 page tables. Record
+   pvh_tlb_flush_needed, non_native_tlb_flush_needed, and tlb_flush_pages
+   in the single existing PV walk via
+   pmap_update_cache_attributes_locked_ex() (no second PV walk). Issue
+   one flush_mmu_tlb_async() only when all mappings are native_pt_ops and
+   tlb_flush_pages (actually changed mapped pages needing TLBI) exceeds
+   256 pages, avoiding spurious system-wide TLB shootdowns on large UPLs
+   with few changed pages. Keep pvh_tlb_flush_needed coalescing on
+   __ARM_PTE_PHYSMAP__ for <= 256 pages, and fall back to per-page pvh
+   walks when non-native pt_ops mappings are present.
 
 3. Pass 3 called pmap_sync_page_attributes_phys() -> flush_dcache() per
    4 KiB page, issuing a dmb sy and dsb sy barrier per page. On non-Apple
    non-coherent arm64 without cpu_cache_dispatch, batch dc civac in
    64-page chunks with one dmb sy and one dsb sy per chunk under
-   disable_preemption()/enable_preemption().
+   disable_preemption()/enable_preemption(), reading cpu_cache_dispatch
+   only after preemption is disabled.
 
 4. upl_commit_range() disabled fast_path_possible and sequential memq
    walking for VM_PURGABLE_VOLATILE and VM_PURGABLE_EMPTY objects, forcing
    IOMemoryDescriptor::complete() on evicted IOSurfaces into per-page
    vm_page_lookup() hash probes and vm_page_do_delayed_work() queue-lock
    batches while holding vm_object_lock exclusively. Allow the batched
-   fast path and guarded memq walk for full-size UPL_LITE IO-wire commits,
+   fast path and guarded memq walk for full-size internal UPL_LITE
+   IO-wire commits only (non-purgeable objects retain upstream scope),
    setting UPL_COMMIT_INACTIVATE for EMPTY and applying the purgeable
    counter and ledger deltas once under vm_page_queue_lock.
 
@@ -42,24 +48,25 @@ vm_pageout.c): with __ARM_PTE_PHYSMAP__ == 0, zeroing after switching to
 VM_WIMG_WCOMB forces bzero_phys_internal() through per-page
 pmap_map_cpu_windows_copy()/pmap_unmap_cpu_windows_copy().
 ---
- osfmk/arm/pmap/pmap.c | 309 +++++++++++++++++++++++++++++++++++++++++---------
- osfmk/vm/vm_upl.c     |  60 ++++++++--
- 2 files changed, 301 insertions(+), 68 deletions(-)
+ osfmk/arm/pmap/pmap.c | 323 ++++++++++++++++++++++++++++++++++++++++----------
+ osfmk/vm/vm_upl.c     |  63 ++++++++--
+ 2 files changed, 314 insertions(+), 72 deletions(-)
 
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index c7e1188..8a53f07 100644
+index c7e1188..3718b6a 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -938,6 +938,8 @@ typedef struct {
+@@ -938,6 +938,9 @@ typedef struct {
  	    state : 8,                      /* The current state of the update machine */
  	    tlb_flush_pass_needed : 1,      /* Tracking whether the tlb flush pass is necessary */
  	    cache_flush_pass_needed : 1,    /* Tracking whether the cache flush pass is necessary */
 +	    pvh_tlb_flush_needed : 1,       /* Tracking whether any changed page has pv_h mappings */
 +	    non_native_tlb_flush_needed : 1,/* Tracking whether any changed page has non-native pt_ops mappings */
++	    tlb_flush_pages : 16,           /* Count of changed pages that actually require TLB invalidation (saturates at 0xFFFF) */
  	:0;
  } batch_set_cache_attr_state_t;
  
-@@ -10706,6 +10708,100 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
+@@ -10706,6 +10709,68 @@ pmap_unmap_compressor_page(ppnum_t pn __unused, void *kva __unused)
   * @param page_list List of pages to be updated.
   * @param cacheattr The new cache attribute.
   */
@@ -89,6 +96,7 @@ index c7e1188..8a53f07 100644
 +	states.cache_flush_pass_needed = false;
 +	states.pvh_tlb_flush_needed = false;
 +	states.non_native_tlb_flush_needed = false;
++	states.tlb_flush_pages = 0;
 +
 +	/* Verify we are being called from a preemptible context. */
 +	pmap_verify_preemptible();
@@ -105,45 +113,12 @@ index c7e1188..8a53f07 100644
 +}
 +
 +MARK_AS_PMAP_TEXT static bool
-+pmap_pvh_has_non_native_mapping_locked(unsigned int pai)
-+{
-+	pv_entry_t **pv_h = pai_to_pvh(pai);
-+	pt_entry_t *pte_p = PT_ENTRY_NULL;
-+	pv_entry_t *pve_p = PV_ENTRY_NULL;
-+
-+	pvh_assert_locked(pai);
-+
-+	if (pvh_test_type(pv_h, PVH_TYPE_PTEP)) {
-+		pte_p = pvh_ptep(pv_h);
-+	} else if (pvh_test_type(pv_h, PVH_TYPE_PVEP)) {
-+		pve_p = pvh_pve_list(pv_h);
-+	}
-+
-+	int pve_ptep_idx = 0;
-+	while ((pve_p != PV_ENTRY_NULL) || (pte_p != PT_ENTRY_NULL)) {
-+		if (pve_p != PV_ENTRY_NULL) {
-+			pte_p = pve_get_ptep(pve_p, pve_ptep_idx);
-+			if (pte_p == PT_ENTRY_NULL) {
-+				goto skip_non_native_pte;
-+			}
-+		}
-+#ifdef PVH_FLAG_IOMMU
-+		if (pvh_ptep_is_iommu(pte_p)) {
-+			goto skip_non_native_pte;
-+		}
-+#endif /* PVH_FLAG_IOMMU */
-+		if (pmap_get_pt_ops(ptep_get_pmap(pte_p)) != &native_pt_ops) {
-+			return true;
-+		}
-+skip_non_native_pte:
-+		pte_p = PT_ENTRY_NULL;
-+		if ((pve_p != PV_ENTRY_NULL) && (++pve_ptep_idx == PTE_PER_PVE)) {
-+			pve_ptep_idx = 0;
-+			pve_p = pve_next(pve_p);
-+		}
-+	}
-+	return false;
-+}
++pmap_update_cache_attributes_locked_ex(
++	ppnum_t ppnum,
++	unsigned attributes,
++	bool perform_tlbi,
++	bool *pvh_mapped_out,
++	bool *non_native_out);
 +
 +#if !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__)
 +MARK_AS_PMAP_TEXT static inline void
@@ -160,7 +135,7 @@ index c7e1188..8a53f07 100644
  void
  pmap_batch_set_cache_attributes(
  	const unified_page_list_t *page_list,
-@@ -10714,16 +10810,8 @@ pmap_batch_set_cache_attributes(
+@@ -10714,16 +10779,8 @@ pmap_batch_set_cache_attributes(
  	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_START, page_list, cacheattr, 0xCECC0DE0);
  
  	if (page_list->type != UNIFIED_PAGE_LIST_TYPE_UPL_ARRAY) {
@@ -179,7 +154,7 @@ index c7e1188..8a53f07 100644
  		unified_page_list_iterator_t iter;
  
  		for (unified_page_list_iterator_init(page_list, &iter);
-@@ -10731,14 +10819,19 @@ pmap_batch_set_cache_attributes(
+@@ -10731,14 +10788,19 @@ pmap_batch_set_cache_attributes(
  		    unified_page_list_iterator_next(&iter)) {
  			bool is_fictitious = false;
  			const ppnum_t pn = unified_page_list_iterator_page(&iter, &is_fictitious);
@@ -191,21 +166,21 @@ index c7e1188..8a53f07 100644
 -#endif /* XNU_MONITOR */
 +			if (__improbable(is_fictitious || !pa_valid(ptoa(pn)))) {
 +				continue;
-+			}
+ 			}
 +			chunk[count++] = (upl_page_info_t){ .phys_addr = pn };
 +			if (count == PMAP_BATCH_WIMG_CHUNK_PAGES) {
 +				pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
 +				count = 0;
- 			}
- 		}
++			}
++		}
 +		if (count > 0) {
 +			pmap_batch_set_cache_attributes_upl(chunk, count, cacheattr);
-+		}
+ 		}
 +		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
  		return;
  	}
  
-@@ -10746,24 +10839,7 @@ pmap_batch_set_cache_attributes(
+@@ -10746,24 +10808,7 @@ pmap_batch_set_cache_attributes(
  		return;
  	}
  
@@ -231,16 +206,17 @@ index c7e1188..8a53f07 100644
  
  	PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING) | DBG_FUNC_END, page_list, cacheattr, 0xCECC0DEF);
  }
-@@ -10883,6 +10959,8 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10883,6 +10928,9 @@ pmap_batch_set_cache_attributes_internal(
  	uint64_t state = states.state;
  	bool tlb_flush_pass_needed = !!(states.tlb_flush_pass_needed);
  	bool cache_flush_pass_needed = !!(states.cache_flush_pass_needed);
 +	bool pvh_tlb_flush_needed = !!(states.pvh_tlb_flush_needed);
 +	bool non_native_tlb_flush_needed = !!(states.non_native_tlb_flush_needed);
++	uint32_t tlb_flush_pages = states.tlb_flush_pages;
  
  	/* For verifying progress. */
  	__assert_only const uint64_t page_index_old = page_index;
-@@ -10904,6 +10982,15 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10904,6 +10952,15 @@ pmap_batch_set_cache_attributes_internal(
  				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
  			}
  
@@ -256,21 +232,32 @@ index c7e1188..8a53f07 100644
  			const unsigned int pai = pa_index(paddr);
  
  			/* Lock the page. */
-@@ -10932,6 +11019,13 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10930,8 +10987,23 @@ pmap_batch_set_cache_attributes_internal(
+ 
+ 			/* Update the cache attributes in PTE and PP_ATTR table. */
  			if (wimg_bits_new != wimg_bits_prev) {
- 				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
+-				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
++				bool page_pvh_mapped = false;
++				bool page_non_native = false;
++				const bool page_needs_tlbi = pmap_update_cache_attributes_locked_ex(
++				    pn, cacheattr, false, &page_pvh_mapped, &page_non_native);
  				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
-+				if (!pvh_test_type(pai_to_pvh(pai), PVH_TYPE_NULL)) {
-+					pvh_tlb_flush_needed = true;
-+					if (!non_native_tlb_flush_needed &&
-+					    pmap_pvh_has_non_native_mapping_locked(pai)) {
++				if (page_needs_tlbi) {
++					tlb_flush_pass_needed = true;
++					if (tlb_flush_pages < 0xFFFFU) {
++						tlb_flush_pages++;
++					}
++					if (page_pvh_mapped) {
++						pvh_tlb_flush_needed = true;
++					}
++					if (page_non_native) {
 +						non_native_tlb_flush_needed = true;
 +					}
 +				}
  			}
  
  			if (pmap_wimg_needs_sync(wimg_bits_prev, wimg_bits_new) ||
-@@ -10980,31 +11074,72 @@ pmap_batch_set_cache_attributes_internal(
+@@ -10980,31 +11052,72 @@ pmap_batch_set_cache_attributes_internal(
  		 * the TLB for it.
  		 */
  		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE2, page_index);
@@ -280,7 +267,7 @@ index c7e1188..8a53f07 100644
 -			const pmap_paddr_t paddr = ptoa(pn);
 -			if (!pa_valid(paddr)) {
 -				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
-+		if (!non_native_tlb_flush_needed && page_cnt > PMAP_BATCH_WIMG_FULL_TLBI_PAGES) {
++		if (!non_native_tlb_flush_needed && tlb_flush_pages > PMAP_BATCH_WIMG_FULL_TLBI_PAGES) {
 +			/* tlbi vmalle1is invalidates all EL1&0 kernel and user native ASIDs. */
 +			flush_mmu_tlb_async();
 +			page_index = page_cnt;
@@ -361,7 +348,7 @@ index c7e1188..8a53f07 100644
  		}
  
  #if HAS_FEAT_XS
-@@ -11054,7 +11189,6 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11054,7 +11167,6 @@ pmap_batch_set_cache_attributes_internal(
  		 * worry about enabling the ops here for AVP.
  		 */
  		enable_dc_mva_ops();
@@ -369,7 +356,7 @@ index c7e1188..8a53f07 100644
  
  		while (page_index < page_cnt) {
  			const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
-@@ -11072,19 +11206,80 @@ pmap_batch_set_cache_attributes_internal(
+@@ -11072,19 +11184,83 @@ pmap_batch_set_cache_attributes_internal(
  
  #if XNU_MONITOR
  			if (__improbable(pmap_pending_preemption() && (page_index < page_cnt))) {
@@ -388,7 +375,14 @@ index c7e1188..8a53f07 100644
  #endif /* !XNU_MONITOR */
 +#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !defined(__ARM_COHERENT_IO__)
 +		while (page_index < page_cnt) {
++#if !XNU_MONITOR
++			disable_preemption();
++#endif /* !XNU_MONITOR */
++			assert(get_preemption_level() > 0);
 +			if (__improbable(getCpuDatap()->cpu_cache_dispatch != NULL)) {
++#if !XNU_MONITOR
++				enable_preemption();
++#endif /* !XNU_MONITOR */
 +				const ppnum_t pn = user_page_list[page_index].phys_addr;
 +				const pmap_paddr_t paddr = ptoa(pn);
 +				if (!pa_valid(paddr)) {
@@ -401,10 +395,6 @@ index c7e1188..8a53f07 100644
 +				if (chunk_end > page_cnt) {
 +					chunk_end = page_cnt;
 +				}
-+#if !XNU_MONITOR
-+				disable_preemption();
-+#endif /* !XNU_MONITOR */
-+				assert(get_preemption_level() > 0);
 +				__asm__ volatile ("dmb sy" ::: "memory");
 +				while (page_index < chunk_end) {
 +					const pmap_paddr_t paddr = ptoa(user_page_list[page_index].phys_addr);
@@ -453,17 +443,77 @@ index c7e1188..8a53f07 100644
  #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
  
  		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
-@@ -11105,6 +11300,8 @@ pbscai_exit:
+@@ -11105,6 +11281,9 @@ pbscai_exit:
  	states_new.state = state;
  	states_new.tlb_flush_pass_needed = tlb_flush_pass_needed ? 1 : 0;
  	states_new.cache_flush_pass_needed = cache_flush_pass_needed ? 1 : 0;
 +	states_new.pvh_tlb_flush_needed = pvh_tlb_flush_needed ? 1 : 0;
 +	states_new.non_native_tlb_flush_needed = non_native_tlb_flush_needed ? 1 : 0;
++	states_new.tlb_flush_pages = (uint64_t)(tlb_flush_pages > 0xFFFFU ? 0xFFFFU : tlb_flush_pages);
  	return states_new;
  }
  
+@@ -11206,12 +11385,16 @@ pmap_set_cache_attributes(
+  * @return Returns true if a TLB flush is needed for this update regardless of
+  *         whether a flush has occurred already.
+  */
+-MARK_AS_PMAP_TEXT bool
+-pmap_update_cache_attributes_locked(
++MARK_AS_PMAP_TEXT static bool
++pmap_update_cache_attributes_locked_ex(
+ 	ppnum_t ppnum,
+ 	unsigned attributes,
+-	bool perform_tlbi)
++	bool perform_tlbi,
++	bool *pvh_mapped_out,
++	bool *non_native_out)
+ {
++	bool pvh_mapped = false;
++	bool non_native_mapped = false;
+ 	pmap_paddr_t    phys = ptoa(ppnum);
+ 	pv_entry_t      *pve_p;
+ 	pt_entry_t      *pte_p;
+@@ -11299,6 +11482,10 @@ pmap_update_cache_attributes_locked(
+ 		}
+ #endif
+ 		pmap = ptep_get_pmap(pte_p);
++		pvh_mapped = true;
++		if (pmap_get_pt_ops(pmap) != &native_pt_ops) {
++			non_native_mapped = true;
++		}
+ #if HAS_FEAT_XS
+ 		/**
+ 		 * TODO: we don't currently allow XS MAIR types on managed memory (see wimg_to_pte()),
+@@ -11343,11 +11530,27 @@ cache_skip_pve:
+ #endif
+ 	}
+ 
++	if (pvh_mapped_out != NULL) {
++		*pvh_mapped_out = pvh_mapped;
++	}
++	if (non_native_out != NULL) {
++		*non_native_out = non_native_mapped;
++	}
++
+ 	PMAP_TRACE(2, PMAP_CODE(PMAP__UPDATE_CACHING) | DBG_FUNC_END, ppnum, attributes);
+ 
+ 	return tlb_flush_needed;
+ }
+ 
++MARK_AS_PMAP_TEXT bool
++pmap_update_cache_attributes_locked(
++	ppnum_t ppnum,
++	unsigned attributes,
++	bool perform_tlbi)
++{
++	return pmap_update_cache_attributes_locked_ex(ppnum, attributes, perform_tlbi, NULL, NULL);
++}
++
+ /**
+  * Mark a pmap as being dedicated to use for a commpage mapping.
+  * The pmap itself will never be activated on a CPU; its mappings will
 diff --git a/osfmk/vm/vm_upl.c b/osfmk/vm/vm_upl.c
-index 67237fe..9d5a879 100644
+index 67237fe..15c1faa 100644
 --- a/osfmk/vm/vm_upl.c
 +++ b/osfmk/vm/vm_upl.c
 @@ -624,6 +624,7 @@ upl_commit_range(
@@ -474,29 +524,31 @@ index 67237fe..9d5a879 100644
  	int                     throttle_page = 0;
  	int                     unwired_count = 0;
  	int                     local_queue_count = 0;
-@@ -783,20 +784,34 @@ process_upl_to_commit:
- 
+@@ -784,19 +785,36 @@ process_upl_to_commit:
  	if ((upl->flags & UPL_IO_WIRE) &&
  	    !(flags & UPL_COMMIT_FREE_ABSENT) &&
--	    !isVectorUPL &&
+ 	    !isVectorUPL &&
 -	    shadow_object->purgable != VM_PURGABLE_VOLATILE &&
 -	    shadow_object->purgable != VM_PURGABLE_EMPTY) {
-+	    !isVectorUPL) {
- 		if (!vm_page_queue_empty(&shadow_object->memq)) {
+-		if (!vm_page_queue_empty(&shadow_object->memq)) {
 -			if (shadow_object->internal && size == shadow_object->vo_size) {
-+			const bool purgable_volatile = (shadow_object->purgable == VM_PURGABLE_VOLATILE);
-+			const bool purgable_empty = (shadow_object->purgable == VM_PURGABLE_EMPTY);
++	    !vm_page_queue_empty(&shadow_object->memq)) {
++		const bool purgable_volatile = (shadow_object->purgable == VM_PURGABLE_VOLATILE);
++		const bool purgable_empty = (shadow_object->purgable == VM_PURGABLE_EMPTY);
++		const bool full_internal_lite =
++		    shadow_object->internal &&
++		    (upl->flags & UPL_LITE) &&
++		    !(upl->flags & (UPL_KERNEL_OBJECT | UPL_SHADOWED)) &&
++		    offset == 0 &&
++		    upl->u_offset == 0 &&
++		    shadow_object->paging_offset == 0 &&
++		    size == shadow_object->vo_size;
 +
++		if ((!purgable_volatile && !purgable_empty) || full_internal_lite) {
 +			if (purgable_empty) {
 +				flags |= UPL_COMMIT_INACTIVATE;
 +			}
-+			if (shadow_object->internal &&
-+			    (upl->flags & UPL_LITE) &&
-+			    !(upl->flags & (UPL_KERNEL_OBJECT | UPL_SHADOWED)) &&
-+			    offset == 0 &&
-+			    upl->u_offset == 0 &&
-+			    shadow_object->paging_offset == 0 &&
-+			    size == shadow_object->vo_size) {
++			if (full_internal_lite) {
  				nxt_page = (vm_page_t)vm_page_queue_first(&shadow_object->memq);
 -				fast_path_full_commit = 1;
 +				memq_walk = true;
@@ -515,7 +567,7 @@ index 67237fe..9d5a879 100644
  				throttle_page = 1;
  			}
  		}
-@@ -821,7 +836,15 @@ process_upl_to_commit:
+@@ -821,7 +839,15 @@ process_upl_to_commit:
  		if (upl->flags & UPL_LITE) {
  			unsigned int    pg_num;
  
@@ -532,7 +584,7 @@ index 67237fe..9d5a879 100644
  				m = nxt_page;
  				nxt_page = (vm_page_t)vm_page_queue_next(&nxt_page->vmp_listq);
  				target_offset = m->vmp_offset;
-@@ -832,7 +855,7 @@ process_upl_to_commit:
+@@ -832,7 +858,7 @@ process_upl_to_commit:
  			if (bitmap_test(upl->lite_list, pg_num)) {
  				bitmap_clear(upl->lite_list, pg_num);
  
@@ -541,7 +593,7 @@ index 67237fe..9d5a879 100644
  					m = vm_page_lookup(shadow_object, obj_offset);
  				}
  			} else {
-@@ -920,8 +943,6 @@ process_upl_to_commit:
+@@ -920,8 +946,6 @@ process_upl_to_commit:
  				dwp->dw_mask |= (DW_clear_busy | DW_PAGE_WAKEUP);
  			}
  			if (fast_path_possible) {
@@ -550,7 +602,7 @@ index 67237fe..9d5a879 100644
  				if (m->vmp_absent) {
  					assert(m->vmp_q_state == VM_PAGE_NOT_ON_Q);
  					assert(m->vmp_wire_count == 0);
-@@ -1243,8 +1264,6 @@ commit_next_page:
+@@ -1243,8 +1267,6 @@ commit_next_page:
  	}
  
  	if (fast_path_possible) {
@@ -559,7 +611,7 @@ index 67237fe..9d5a879 100644
  
  		if (local_queue_count || unwired_count) {
  			if (local_queue_count) {
-@@ -1309,6 +1328,23 @@ commit_next_page:
+@@ -1309,6 +1331,23 @@ commit_next_page:
  			}
  			if (unwired_count) {
  				vm_page_wire_count -= unwired_count;
