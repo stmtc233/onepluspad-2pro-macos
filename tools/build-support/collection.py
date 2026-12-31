@@ -76,14 +76,24 @@ def extra_rebinds(path, fileset_kc):
 def cover_personality(entries):
     # Inherit parser and preference defaults from the pinned donor at build time.
     # Only the UART cover has a mechanical switch without force or an actuator.
+    # The pinned 613 donor is the 90 Hz USB Magic Trackpad 2, which carries
+    # HIDPointerReportRate=0 and a 48545/65536 (~0.7407) multiplier that
+    # ReportIntervalServiceFilter only recomputes for Bluetooth transports.
+    # Built-in 120 Hz MacBook trackpads (AppleTopCaseDriverV2 Mac MTP MT
+    # personalities) set HIDPointerReportRate=120 and omit those two keys;
+    # the cover's touchpad also scans at ~120 Hz (~8 ms).
     entry = next(e for e in entries if e['CFBundleIdentifier'] == TOPCASE)
     rules = entry['IOKitPersonalities']
     stock = rules[MT_RULE]
+    defaults = dict(stock['DefaultMultitouchProperties'],
+                    ForceSupported=False, ActuationSupported=False,
+                    HIDPointerReportRate=120)
+    defaults.pop('HIDPointerAccelerationMultiplier', None)
+    defaults.pop('HIDPointerAccelerationTargetRateUs', None)
     rules[COVER_RULE] = dict(stock,
         IOParentMatch={'IOProviderClass': 'ErhaiCoverHID'},
         IOProbeScore=stock.get('IOProbeScore', 0) + 1,
-        DefaultMultitouchProperties=dict(stock['DefaultMultitouchProperties'],
-                                         ForceSupported=False, ActuationSupported=False))
+        DefaultMultitouchProperties=defaults)
 
 
 def check_trackpad(bundles, executables):
@@ -109,7 +119,10 @@ def check_trackpad(bundles, executables):
     defaults = cover['DefaultMultitouchProperties']
     if (cover['IOParentMatch'] != {'IOProviderClass': 'ErhaiCoverHID'}
             or cover['IOProbeScore'] <= rules[MT_RULE].get('IOProbeScore', 0)
-            or defaults['ForceSupported'] is not False or defaults['ActuationSupported'] is not False):
+            or defaults['ForceSupported'] is not False or defaults['ActuationSupported'] is not False
+            or defaults.get('HIDPointerReportRate') != 120
+            or 'HIDPointerAccelerationMultiplier' in defaults
+            or 'HIDPointerAccelerationTargetRateUs' in defaults):
         raise ValueError('Invalid cover-specific trackpad capabilities')
     print(f'{MT_RULE} and {COVER_RULE} backed by {MT_DRIVER} fileset entry')
 
