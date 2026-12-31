@@ -196,7 +196,7 @@ void frameTimes() {
         assert(next.update(f.bytes, 30));
         clock.sampled(now, next.scanSince(d));
         d = next;
-        return clock.next(now);
+        return clock.next();
     };
     uint64_t last = read(500, 0);
     assert(last == 500);
@@ -205,7 +205,7 @@ void frameTimes() {
         assert(at == last + 8);
         last = at;
     }
-    assert(clock.next(740) == 741);        // a frame split in two
+    assert(clock.next() == 741);           // a frame split in two
     assert(read(748, 80, false) == 748);   // the lift
     // The next touch, sooner than its clock says, and one after a pause within the touch.
     assert(read(800, 50000) == 800 && read(801, 80) == 808 && read(3000, 21920) == 3000);
@@ -213,6 +213,14 @@ void frameTimes() {
     assert(read(3008, 0) == 3008 && read(3016, 0) == 3016 && read(3016, 0) == 3017);
     // Never back in time.
     assert(read(3016, 80) == 3024 && read(3017, 0, false) == 3025 && read(3018, 80) == 3026);
+    // Release after a lagged burst clears stale negative ahead instead of backdating the lift.
+    clock.reset();
+    d = {};
+    assert(read(500, 0) == 500);
+    assert(read(524, 80) == 508);
+    assert(clock.next() == 509);
+    clock.sampled(524, 0);
+    assert(clock.next() == 524);
 }
 }
 

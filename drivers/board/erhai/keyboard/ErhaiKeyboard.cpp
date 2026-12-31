@@ -564,7 +564,7 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
     if (!h) return false;
     if (now.occupied()) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); sm8750_display_input(); }
     erhaimt::InputReport r;
-    r.encode(last, now, surface, session.touchClock.next(erhaiuart::milliseconds() - session.touchEpoch));
+    r.encode(last, now, surface, session.touchClock.next());
     h->input->setLength(r.length);
     if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
         h->handleReport(h->input) != kIOReturnSuccess) {
@@ -580,7 +580,10 @@ bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &no
 void releaseTouch() {
     bleDecoder={};
     session.touchRxErr = false;
-    if (devices[1]) devices[1]->pad.release(deliverTouch);
+    if (devices[1]) {
+        session.touchClock.sampled(erhaiuart::milliseconds() - session.touchEpoch, 0);
+        devices[1]->pad.release(deliverTouch);
+    }
 }
 
 void syncTouchMode() {

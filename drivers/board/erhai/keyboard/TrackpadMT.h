@@ -106,10 +106,11 @@ struct FrameClock {
     void paced(uint64_t nowMs) {
         const uint64_t earliest = lastMs + 7;
         ahead = started && earliest > nowMs ? int64_t(10 * (earliest - nowMs)) : 0;
+        readMs = nowMs;
     }
 
-    uint64_t next(uint64_t nowMs) {
-        const uint64_t ms = uint64_t(int64_t(10 * nowMs) + ahead) / 10;
+    uint64_t next() {
+        const uint64_t ms = uint64_t(int64_t(10 * readMs) + ahead) / 10;
         lastMs = started && ms <= lastMs ? lastMs + 1 : ms;
         started = true;
         return lastMs;

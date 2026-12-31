@@ -269,27 +269,41 @@ static void clockAndHeartbeat() {
     // FrameClock guarantees strictly increasing timestamps across split frames in the same millisecond
     // and never moves backward, while catching up cleanly once real elapsed time advances.
     FrameClock clk{};
-    assert(clk.next(0) == 0);
-    assert(clk.next(0) == 1);      // same-ms split frame gets +1 ms
-    assert(clk.next(0) == 2);
-    assert(clk.next(10) == 10);    // real clock catches up without drift
-    assert(clk.next(9) == 11);     // non-monotonic source never steps backward
+    clk.sampled(0, 0);
+    assert(clk.next() == 0);
+    assert(clk.next() == 1);       // same-ms split frame gets +1 ms
+    assert(clk.next() == 2);
+    clk.sampled(10, 0);
+    assert(clk.next() == 10);      // real clock catches up without drift
+    clk.sampled(9, 0);
+    assert(clk.next() == 11);      // non-monotonic source never steps backward
     clk.reset();
-    assert(clk.next(5) == 5);
+    clk.sampled(5, 0);
+    assert(clk.next() == 5);
 
     // Ten frames read together after a pause keep a scan interval between them; the lead is gone within half a second.
     clk.reset();
     clk.paced(1000);
-    uint64_t time = clk.next(1000);
+    uint64_t time = clk.next();
     for (unsigned i = 0; i < 10; ++i) {
         clk.paced(1075);
-        const uint64_t at = clk.next(1075);
+        const uint64_t at = clk.next();
         assert(at == (i ? time + 7 : 1075));
         time = at;
     }
+    // Release after a burst clears stale ahead once wall time catches up,
+    // and stays strictly monotonic when wall time is still behind lastMs.
+    {
+        FrameClock rel = clk;
+        rel.sampled(1325, 0);
+        assert(rel.next() == 1325);
+        rel = clk;
+        rel.sampled(1075, 0);
+        assert(rel.next() == time + 1);
+    }
     for (unsigned i = 1; i <= 63; ++i) {
         clk.paced(1075 + 8 * i);
-        const uint64_t at = clk.next(1075 + 8 * i);
+        const uint64_t at = clk.next();
         assert(at - time >= 7 && at - time <= 8);
         time = at;
     }
@@ -302,9 +316,10 @@ static void clockAndHeartbeat() {
     clk.reset();
     std::vector<unsigned> timestamps;
     const std::vector<uint8_t> split = {0x00,0,0,0,0, 0x02,120,0,130,0, 2,0};
+    clk.paced(42);
     assert(raw.update(split.data(), split.size(), [&](const Contacts &now) {
         InputReport r{};
-        const uint64_t ts = clk.next(42);
+        const uint64_t ts = clk.next();
         r.encode(last, now, cover, ts);
         timestamps.push_back(bits(r.bytes + 9, 3, 21));
         last = now;
